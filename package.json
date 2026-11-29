@@ -1,0 +1,32 @@
+{
+  "name": "paseo-chat-annotations",
+  "version": "0.1.1",
+  "private": true,
+  "type": "module",
+  "files": [
+    "paseo-plugin.json",
+    "OVERVIEW.md",
+    "index.client.ts",
+    "index.server.ts",
+    "client/",
+    "server/",
+    "shared/"
+  ],
+  "scripts": {
+    "test": "node --experimental-strip-types --test tests/*.test.ts",
+    "typecheck": "tsc --noEmit",
+    "test:browser": "node tests/browser.mjs",
+    "test:native-ui": "node tests/native-ui.mjs"
+  },
+  "devDependencies": {
+    "@getpaseo/plugin": "0.17.3",
+    "@types/node": "^24.0.0",
+    "@types/react": "^19.1.16",
+    "esbuild": "^0.25.12",
+    "playwright": "^1.58.2",
+    "react": "19.1.0",
+    "react-dom": "19.1.0",
+    "react-native": "^0.81.5",
+    "typescript": "^5.9.3"
+  }
+}
