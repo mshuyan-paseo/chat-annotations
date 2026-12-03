@@ -1,6 +1,8 @@
 {
   "id": "chat-annotations",
   "name": "聊天批注",
-  "description": "聊天选字批注与合并发送；包含桌面版和原生手机试用适配。",
-  "requirements": { "paseo": ">=0.15.0" }
+  "description": "v0.1.2 · 聊天选字批注与合并发送；包含桌面版和原生手机试用适配。",
+  "requirements": {
+    "paseo": ">=0.15.0"
+  }
 }
