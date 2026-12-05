@@ -12,4 +12,3 @@ const requestSchema = z.discriminatedUnion('op', [
 ]);
 export type MobileRequest = z.infer<typeof requestSchema>;
 export const mobileStateRpc = defineRpc({ name: 'mobile.annotations.state', input: requestSchema, output: z.object({ raw: z.string() }) });
-export const mobileStatusRpc = defineRpc({ name: 'mobile.annotations.status', input: z.object({ platform: z.string(), osVersion: z.string(), markdown: z.boolean(), stage: z.string(), menus: z.number().optional(), sendBound: z.boolean().optional(), agentId: z.string().optional(), workspaceId: z.string().optional() }), output: z.object({}) });

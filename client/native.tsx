@@ -5,7 +5,7 @@ import { useAgent } from '@getpaseo/plugin/client';
 import * as UI from '@getpaseo/plugin/client/ui';
 import { Icon, Modal, TextInput, ScrollView, useToast } from '@getpaseo/plugin/client/react-native';
 import { z } from 'zod';
-import { mobileStateRpc, mobileStatusRpc } from '../shared/mobile-rpc.ts';
+import { mobileStateRpc } from '../shared/mobile-rpc.ts';
 import { scopeKey, type Scope, type Anchor, type Annotation } from '../shared/model.ts';
 import { NativeSession } from './native-session.ts';
 import {
@@ -25,14 +25,10 @@ import {
 const messageSchema = z.object({ messageId: z.string(), text: z.string() });
 type MessageData = z.infer<typeof messageSchema>;
 const Markdown = (UI as unknown as { Markdown?: ComponentType<{ children: string }> }).Markdown;
-export function reportAnnotationClient(client: PluginClientContext, stage = 'loaded', menus?: number, sendBound?: boolean, scope?: Pick<Scope, 'agentId' | 'workspaceId'>) {
-  void client.rpc(mobileStatusRpc, { platform: Platform.OS, osVersion: String(Platform.Version), markdown: !!Markdown, stage, menus, sendBound, ...scope }).catch(() => {});
-}
 
 /** Runtime-only native adaptation, activated exclusively in the official native client. */
 export function startNativeAnnotations(client: PluginClientContext): () => void {
   if (Platform.OS === 'web') return () => {};
-  reportAnnotationClient(client);
   const sessions = new Map<string, NativeSession>(), probes = new Map<string, Set<any>>();
   const pills = new Map<string, PluginButtonRegistration>(), sends = new Map<any, () => void>();
   const pillVisibility = new Map<string, boolean>();
@@ -40,7 +36,6 @@ export function startNativeAnnotations(client: PluginClientContext): () => void 
   const bootstraps = new Map<string, PluginButtonRegistration>();
   const removers: (() => void | Promise<void>)[] = [], listeners = new Set<() => void>();
   let revision = 0, disposed = false, active = AppState.currentState !== 'background';
-  let timelineReported = false, messageReported = false;
   let editorToken = 0;
   let editing: { key: string; token: number; anchor: Anchor; note?: Annotation } | undefined;
   let notify = (message: string) => { console.warn('[chat-annotations mobile]', message); };
@@ -147,7 +142,6 @@ export function startNativeAnnotations(client: PluginClientContext): () => void 
 
       for (const [hostKey, { fiber, messageId }] of desired) {
         const onSelect = (selected: Omit<Anchor, 'messageId' | 'rowId'>) => {
-          reportAnnotationClient(client, 'selection-item-pressed', patchedHosts.size, session.nativeSendBound, scope);
           openEditor(session, { ...selected, messageId, rowId: '' });
         };
         const existing = patchedHosts.get(hostKey);
@@ -168,7 +162,6 @@ export function startNativeAnnotations(client: PluginClientContext): () => void 
       if (session.menuViews !== count) {
         session.menuViews = count;
         emit();
-        reportAnnotationClient(client, 'selection-adapter', count, session.nativeSendBound, scope);
       }
       syncPillVisibility();
     };
@@ -241,7 +234,6 @@ export function startNativeAnnotations(client: PluginClientContext): () => void 
         });
         useEffect(() => {
           const view = ref.current;
-          reportAnnotationClient(client, view ? 'pill-probe-mounted' : 'pill-probe-missing', undefined, undefined, scope);
           if (!view) return;
           adapterReady.current = true;
           const set = probes.get(key) ?? new Set(); set.add(view); probes.set(key, set);
@@ -281,7 +273,7 @@ export function startNativeAnnotations(client: PluginClientContext): () => void 
         void session.submit().catch(report); return true;
       }); sends.set(instance, cleanup);
     }
-    if (session.nativeSendBound !== !!candidates.length) { session.nativeSendBound = !!candidates.length; emit(); reportAnnotationClient(client, 'send-adapter', session.menuViews, !!candidates.length, session.scope); }
+    if (session.nativeSendBound !== !!candidates.length) { session.nativeSendBound = !!candidates.length; emit(); }
   }
   function Editor({ session, theme }: { session: NativeSession; theme: PluginScreenProps['theme'] }) {
     useRevision();
@@ -385,7 +377,6 @@ export function startNativeAnnotations(client: PluginClientContext): () => void 
       return session?.store.list(scope).filter(note => note.anchor.messageId === props.item.data.messageId) ?? [];
     }, [noteSignature, key, workspaceId, props.item.data.messageId]);
     useEffect(() => {
-      if (!messageReported) { messageReported = true; reportAnnotationClient(client, workspaceId ? 'message-mounted' : 'message-awaiting-workspace', undefined, undefined, scope); }
       if (!workspaceId) return;
       notify = message => toast.show(message);
       const session = sessionFor(scope), view = ref.current; if (!view) return;
@@ -476,7 +467,6 @@ export function startNativeAnnotations(client: PluginClientContext): () => void 
   if (Markdown) {
     removers.push(client.addTimelineRenderer({ kind: 'native-annotations', version: 1, schema: messageSchema, Component: Message }));
     removers.push(client.addTimelineTransformer({ id: 'native-annotations', query: { itemType: 'assistant_message' }, transform: ({ item }) => {
-      if (!timelineReported) { timelineReported = true; reportAnnotationClient(client, item.messageId ? 'timeline-has-message-id' : 'timeline-no-message-id'); }
       if (!item.messageId) return;
       return { items: [{ type: 'plugin', kind: 'native-annotations', version: 1, data: { messageId: item.messageId, text: item.text } }] };
     } }));
