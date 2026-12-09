@@ -4,8 +4,8 @@ import type { MobileRequest } from '../shared/mobile-rpc.ts';
 
 /**
  * One annotation session per host/workspace/agent scope. Web sessions share a
- * localStorage-backed store; native sessions mirror drafts persisted on the
- * connected host through the mobile state RPC. Sending is not part of a
+ * browser-local-storage-backed store; native sessions mirror drafts persisted
+ * on the connected host through the mobile state RPC. Sending is not part of a
  * session: the official composer attachment carries the drafts.
  */
 export interface AnnotationSession {
@@ -57,7 +57,7 @@ class WebSession extends BaseSession {
     this.ready = true;
   }
   private guard(): void { if (this.error) throw new Error(this.error); }
-  async load(): Promise<void> { /* localStorage is read synchronously at construction. */ }
+  async load(): Promise<void> { /* web storage is read synchronously at construction. */ }
   async add(anchor: Anchor, question: string): Promise<void> { this.guard(); this.store.add(this.scope, anchor, question); this.emit(); }
   async update(id: string, revision: number, question: string): Promise<void> { this.guard(); this.store.update(this.scope, id, revision, question); this.emit(); }
   async remove(id: string, revision: number): Promise<void> { this.guard(); this.store.remove(this.scope, id, revision); this.emit(); }
