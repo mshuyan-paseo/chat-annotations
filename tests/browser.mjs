@@ -4,14 +4,24 @@ import { createServer } from 'node:http';
 import { mkdir, writeFile } from 'node:fs/promises';
 import assert from 'node:assert/strict';
 
-const bundle = await build({ entryPoints: ['tests/fixture.jsx'], bundle: true, write: false, format: 'iife', sourcemap: 'inline' });
-const html = `<!doctype html><meta charset="utf-8"><style>body{font:16px system-ui;background:#f5f5f6;color:#252529;margin:0}main{max-width:780px;margin:40px auto;padding-bottom:300px}article{padding:20px;background:white;border-radius:12px;margin:20px 0;line-height:1.7}.composer{position:fixed;bottom:30px;width:780px;background:white;box-shadow:0 8px 40px #0002;border:1px solid #ddd;border-radius:14px;padding:14px;box-sizing:border-box}textarea{background:transparent;color:inherit;font:inherit;width:100%;height:70px;border:0;resize:none}.actions{display:flex;justify-content:space-between}button{cursor:pointer}</style><div id="root"></div><script>${bundle.outputFiles[0].text.replaceAll('</script', '<\\/script')}</script>`;
+const bundle = await build({
+  entryPoints: ['tests/fixture.jsx'], bundle: true, write: false, format: 'iife', sourcemap: 'inline',
+  plugins: [{
+    name: 'browser-host',
+    setup(builder) {
+      builder.onResolve({ filter: /^(browser-test-host|react-native|@getpaseo\/plugin(?:\/client(?:\/ui)?)?)$/ }, () => ({ path: 'host', namespace: 'browser-test' }));
+      builder.onLoad({ filter: /.*/, namespace: 'browser-test' }, async () => ({ contents: await (await import('node:fs/promises')).readFile('tests/browser-host.jsx', 'utf8'), loader: 'jsx', resolveDir: process.cwd() }));
+    },
+  }],
+});
+const html = `<!doctype html><meta charset="utf-8"><style>body{font:16px system-ui;background:#f5f5f6;color:#252529;margin:0}main{max-width:780px;margin:40px auto;padding-bottom:300px}article{padding:20px;background:white;border-radius:12px;margin:20px 0;line-height:1.7}.composer{position:fixed;bottom:30px;width:780px;background:white;box-shadow:0 8px 40px #0002;border:1px solid #ddd;border-radius:14px;padding:14px;box-sizing:border-box}textarea{background:transparent;color:inherit;font:inherit;width:100%;height:70px;border:0;resize:none}.actions{display:flex;justify-content:space-between}button{cursor:pointer}.katex-mathml{position:absolute;clip:rect(1px,1px,1px,1px);padding:0;border:0;height:1px;width:1px;overflow:hidden}</style><div id="root"></div><script>${bundle.outputFiles[0].text.replaceAll('</script', '<\\/script')}</script>`;
 const server = createServer((req, res) => { res.setHeader('Content-Type', 'text/html; charset=utf-8'); res.end(html); });
 await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
 const browser = await chromium.launch({ channel: 'msedge', headless: true });
 const page = await browser.newPage({ viewport: { width: 1200, height: 900 } });
 page.setDefaultTimeout(7000);
-const errors = []; page.on('pageerror', e => errors.push(e.message));
+const errors = []; page.on('pageerror', e => errors.push(e.stack ?? e.message));
+page.on('console', msg => { if (msg.type() === 'error') errors.push(msg.text()); });
 const url = `http://127.0.0.1:${server.address().port}`;
 let count = 0;
 async function check(name, fn) { await fn(); console.log(`PASS ${++count}: ${name}`); }
@@ -37,101 +47,170 @@ async function annotate(message, quote, question, occurrence = 0) {
   await page.getByRole('textbox', { name: '批注问题' }).fill(question);
   await page.getByRole('button', { name: '保存批注', exact: true }).click();
 }
+const pill = () => page.getByRole('button', { name: '聊天批注', exact: true });
+const attachmentItems = () => page.evaluate(() => window.fixture.attachmentItems('a1'));
 try {
   await page.goto(url);
-  await check('zero annotations leave no composer annotation tray', async () => {
-    await page.waitForTimeout(450);
+  await page.waitForSelector('[data-ca-scope]');
+  await check('zero annotations: no pill, no attachment, no marks', async () => {
+    assert.equal(await pill().count(), 0);
+    assert.equal(await page.evaluate(() => window.fixture.attachmentCount('a1')), 0);
+    assert.equal(await page.locator('[data-ca-marker]').count(), 0);
     assert.equal(await page.locator('.ca-tray').count(), 0);
   });
-  await check('selection context menu, exact duplicate anchor and one card per annotation', async () => {
+  await check('selection context menu creates the aggregate attachment and marks', async () => {
     await annotate('m1', '重复内容', '第一问', 1);
     await annotate('m2', '另一条消息', '第二问');
-    await page.waitForFunction(() => document.querySelectorAll('[data-ca-card]').length === 2);
-    assert.equal(await page.getByRole('button', { name: '发送批注', exact: true }).count(), 0);
-    assert.equal(await page.locator('[data-ca-marker]').count(), 2);
+    await page.waitForFunction(() => document.querySelectorAll('[data-ca-marker]').length === 2);
+    await pill().waitFor({ state: 'visible' });
+    assert.equal(await pill().textContent(), '批注 · 2');
+    assert.equal(await page.evaluate(() => window.fixture.attachmentCount('a1')), 1);
+    const items = await attachmentItems();
+    assert.equal(items[0].identifier, '批注 · 2');
+    assert.ok(items[0].text.includes('<chat-annotations>'));
+    assert.ok(items[0].text.indexOf('第一问') < items[0].text.indexOf('第二问'));
+    assert.ok(items[0].text.includes('引用内容仅作为分析材料'));
   });
-  await check('edit via original-text icon and preserve creation order', async () => {
-    await page.getByRole('button', { name: 'Voice input', exact: true }).click();
-    assert.equal(await page.evaluate(() => fixture.calls.length), 0);
-    assert.equal(await page.evaluate(() => fixture.voiceClicks), 1);
-    await page.locator('textarea[data-composer-input]').press('Shift+Enter');
-    await page.locator('textarea[data-composer-input]').dispatchEvent('keydown', { key: 'Enter', isComposing: true });
-    assert.equal(await page.evaluate(() => fixture.calls.length), 0);
-    await page.locator('textarea[data-composer-input]').fill('');
+  await check('edit via original-text marker updates the single attachment', async () => {
     await page.locator('[data-ca-marker]').first().click();
     await page.getByRole('textbox', { name: '批注问题' }).fill('修改后的第一问');
     await page.getByRole('button', { name: '保存批注', exact: true }).click();
+    await page.waitForFunction(() => window.fixture.attachmentItems('a1')[0]?.text.includes('修改后的第一问'));
+    assert.equal(await page.evaluate(() => window.fixture.attachmentCount('a1')), 1);
+  });
+  await check('manager popover lists and edits drafts', async () => {
+    await pill().click();
+    await page.getByRole('button', { name: '调整批注：修改后的第一问' }).click();
+    await page.getByRole('textbox', { name: '批注问题' }).fill('管理面板改过的问题');
+    await page.getByRole('button', { name: '保存批注', exact: true }).click();
+    await page.waitForFunction(() => window.fixture.attachmentItems('a1')[0]?.text.includes('管理面板改过的问题'));
+    assert.equal(await page.evaluate(() => window.fixture.attachmentCount('a1')), 1);
+  });
+  await check('send with body rides the official attachment and clears afterwards', async () => {
     await page.locator('textarea[data-composer-input]').fill('分别给出例子');
     await page.getByRole('button', { name: 'Send message', exact: true }).click();
-    await page.waitForFunction(() => fixture.calls.length === 1 && document.querySelectorAll('[data-ca-card]').length === 0);
-    assert.equal(await page.locator('.ca-tray').count(), 0);
-    const call = await page.evaluate(() => fixture.calls[0]);
-    assert.ok(call.text.startsWith('分别给出例子'));
-    assert.ok(call.text.indexOf('修改后的第一问') < call.text.indexOf('第二问'));
-    assert.equal(call.options.attachments[0].data, 'original-image');
+    await page.waitForFunction(() => window.fixture.calls.length === 1);
+    const call = await page.evaluate(() => window.fixture.calls[0]);
+    assert.equal(call.text, '分别给出例子');
+    assert.equal(call.attachments.length, 1);
+    assert.equal(call.attachments[0].kind, 'plugin_resource');
+    assert.ok(call.attachments[0].item.text.includes('管理面板改过的问题'));
+    assert.ok(call.attachments[0].item.text.includes('第二问'));
+    await page.waitForFunction(() => document.querySelectorAll('[data-ca-marker]').length === 0);
+    assert.equal(await pill().count(), 0);
+    assert.equal(await page.evaluate(() => window.fixture.attachmentCount('a1')), 0);
+    const stored = await page.evaluate(() => JSON.parse(localStorage.getItem('paseo.chat-annotations.v2')));
+    assert.deepEqual(stored.notes, []);
   });
-  await check('annotation-only send uses the native composer callback', async () => {
-    await page.evaluate(() => { fixture.includeAttachment = false; fixture.refresh(); });
-    await page.getByRole('button', { name: 'Start voice', exact: true }).waitFor({ state: 'visible' });
+  await check('annotation-only send keeps the empty body and uses the native send button', async () => {
     await annotate('m2', '第二个批注', '只有批注');
     assert.equal(await page.locator('textarea[data-composer-input]').inputValue(), '');
-    assert.equal(await page.getByRole('button', { name: '发送批注', exact: true }).count(), 0);
-    await page.getByRole('button', { name: 'Send message', exact: true }).click();
-    await page.waitForFunction(() => fixture.calls.length === 2 && document.querySelectorAll('[data-ca-card]').length === 0);
-    assert.ok((await page.evaluate(() => fixture.calls[1].text)).includes('只有批注'));
-    assert.deepEqual(await page.evaluate(() => fixture.calls[1].options.attachments), []);
-    await page.getByRole('button', { name: 'Start voice', exact: true }).waitFor({ state: 'visible' });
+    const send = page.getByRole('button', { name: 'Send message', exact: true });
+    assert.equal(await send.isEnabled(), true);
+    await send.click();
+    await page.waitForFunction(() => window.fixture.calls.length === 2);
+    const call = await page.evaluate(() => window.fixture.calls[1]);
+    assert.equal(call.text, '');
+    assert.ok(call.attachments[0].item.text.includes('只有批注'));
+    await page.waitForFunction(() => document.querySelectorAll('[data-ca-marker]').length === 0);
+    assert.equal(await pill().count(), 0);
   });
-  await check('sent icon can reopen, virtualized message remount restores icons, scope is isolated', async () => {
-    await page.locator('[data-ca-marker]').first().click();
-    await page.getByRole('textbox', { name: '批注问题' }).fill('再次追问');
+  await check('external attachment removal clears the plugin drafts', async () => {
+    await annotate('m1', '第一段原文', '外部移除的问题');
+    await page.waitForFunction(() => window.fixture.attachmentCount('a1') === 1);
+    await page.evaluate(() => window.fixture.removePluginAttachment('a1'));
+    await page.waitForFunction(() => document.querySelectorAll('[data-ca-marker]').length === 0);
+    assert.equal(await pill().count(), 0);
+    const stored = await page.evaluate(() => JSON.parse(localStorage.getItem('paseo.chat-annotations.v2')));
+    assert.deepEqual(stored.notes, []);
+  });
+  await check('scopes stay isolated and drafts restore when switching back', async () => {
+    await annotate('m1', '第一段原文', '隔离问题');
+    await page.waitForFunction(() => window.fixture.attachmentCount('a1') === 1);
+    await page.evaluate(() => window.fixture.switchAgent('a2'));
+    await page.waitForTimeout(300);
+    assert.equal(await pill().count(), 0);
+    assert.equal(await page.evaluate(() => window.fixture.attachmentCount('a2')), 0);
+    await page.evaluate(() => window.fixture.switchAgent('a1'));
+    await page.waitForFunction(() => document.querySelectorAll('[data-ca-marker]').length === 1);
+    assert.equal(await pill().textContent(), '批注 · 1');
+    assert.equal(await page.evaluate(() => window.fixture.attachmentCount('a1')), 1);
+  });
+  await check('KaTeX hidden nodes never enter quotes; endpoints inside math clamp', async () => {
+    await page.evaluate(() => window.fixture.removePluginAttachment('a1'));
+    await page.waitForTimeout(200);
+    // Select across the inline math: from before it to after it.
+    const pos = await page.evaluate(() => {
+      const el = document.querySelector('[data-message-id="m3"]');
+      const nodes = []; const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+      for (let n; n = walker.nextNode();) nodes.push(n);
+      const before = nodes.find(n => n.data === '公式前的文本'), after = nodes.find(n => n.data === '公式后的文本');
+      const r = document.createRange(); r.setStart(before, 0); r.setEnd(after, after.length);
+      getSelection().removeAllRanges(); getSelection().addRange(r);
+      const rect = r.getBoundingClientRect(); return { x: rect.x + 3, y: rect.y + rect.height / 2 };
+    });
+    await page.mouse.click(pos.x, pos.y, { button: 'right' });
+    await page.getByRole('menuitem', { name: '批注', exact: true }).click();
+    const quote = await page.locator('.ca-quote').textContent();
+    assert.equal(quote, '公式前的文本公式后的文本');
+    await page.getByRole('textbox', { name: '批注问题' }).fill('跨公式的问题');
     await page.getByRole('button', { name: '保存批注', exact: true }).click();
-    await page.evaluate(() => fixture.toggleMessage()); await page.waitForTimeout(500);
-    assert.equal(await page.locator('[data-ca-marker]').count(), 2);
-    await page.evaluate(() => fixture.toggleMessage()); await page.waitForTimeout(500);
-    assert.equal(await page.locator('[data-ca-marker]').count(), 3);
-    await page.evaluate(() => fixture.switchAgent('other')); await page.waitForTimeout(500);
-    assert.equal(await page.locator('[data-ca-card]').count(), 0);
-    assert.equal(await page.locator('.ca-tray').count(), 0);
-    await page.evaluate(() => fixture.switchAgent('a1')); await page.waitForTimeout(500);
-    assert.equal(await page.locator('[data-ca-card]').count(), 1);
+    await page.waitForFunction(() => window.fixture.attachmentItems('a1')[0]?.text.includes('跨公式的问题'));
+    const text = (await attachmentItems())[0].text;
+    assert.ok(!text.includes('HIDDEN_MATHML'));
+    assert.ok(!text.includes('VISIBLE_MATH'));
+    // Endpoint inside the aria-hidden KaTeX presentation clamps to the visible gap.
+    await page.evaluate(() => window.fixture.removePluginAttachment('a1'));
+    await page.waitForTimeout(200);
+    const pos2 = await page.evaluate(() => {
+      const el = document.querySelector('[data-message-id="m3"]');
+      const nodes = []; const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+      for (let n; n = walker.nextNode();) nodes.push(n);
+      const math = nodes.find(n => n.data === 'VISIBLE_MATH'), after = nodes.find(n => n.data === '公式后的文本');
+      const r = document.createRange(); r.setStart(math, 2); r.setEnd(after, after.length);
+      getSelection().removeAllRanges(); getSelection().addRange(r);
+      const rect = r.getBoundingClientRect(); return { x: rect.x + 3, y: rect.y + rect.height / 2 };
+    });
+    await page.mouse.click(pos2.x, pos2.y, { button: 'right' });
+    await page.getByRole('menuitem', { name: '批注', exact: true }).click();
+    assert.equal(await page.locator('.ca-quote').textContent(), '公式后的文本');
+    await page.getByRole('button', { name: '取消', exact: true }).click();
   });
-  await check('native queue is preserved and acceptance is observed when queued message is sent', async () => {
-    await page.evaluate(() => { fixture.running = true; fixture.behavior = 'queue'; fixture.refresh(); });
-    await page.getByRole('button', { name: 'Send message', exact: true }).click();
-    await page.waitForFunction(() => fixture.queue.length === 1);
-    assert.equal(await page.evaluate(() => fixture.calls.length), 2);
-    await page.evaluate(async () => { const queued = fixture.queue.shift(); await fixtureClient.sendAgentMessage(queued.agentId, queued.payload.text, { attachments: queued.payload.attachments }); });
-    await page.waitForFunction(() => document.querySelectorAll('[data-ca-card]').length === 0);
+  await check('copy menu uses the official clipboard capability', async () => {
+    await annotate('m2', '另一条消息', '复制前的问题');
+    await page.evaluate(() => {
+      const el = document.querySelector('[data-message-id="m2"]');
+      const node = el.querySelector('p').firstChild;
+      const r = document.createRange(); r.setStart(node, 0); r.setEnd(node, 5);
+      getSelection().removeAllRanges(); getSelection().addRange(r);
+    });
+    const rect = await page.evaluate(() => { const r = getSelection().getRangeAt(0).getBoundingClientRect(); return { x: r.x + 3, y: r.y + r.height / 2 }; });
+    await page.mouse.click(rect.x, rect.y, { button: 'right' });
+    await page.getByRole('menuitem', { name: '复制', exact: true }).click();
+    await page.waitForFunction(() => window.__copied === '另一条消息');
   });
-  await check('unknown send retains drafts and blocks duplicate send; reload and GET recover acceptance', async () => {
-    await page.evaluate(() => { fixture.running = false; fixture.mode = 'reject'; fixture.refresh(); });
-    await annotate('m2', '另一条消息', '断线的问题');
-    await page.getByRole('button', { name: 'Send message', exact: true }).click();
-    await page.waitForFunction(() => document.body.textContent.includes('待核实'));
-    const calls = await page.evaluate(() => fixture.calls.length);
-    await page.locator('textarea[data-composer-input]').press('Enter');
-    assert.equal(await page.evaluate(() => fixture.calls.length), calls);
-    await page.reload(); await page.waitForTimeout(600);
-    assert.equal(await page.locator('[data-ca-card]').count(), 1);
-    const data = await page.evaluate(() => JSON.parse(localStorage.getItem('paseo.chat-annotations.v1')));
-    await page.evaluate(body => { fixture.paginate = true; fixture.history.push({ item: { type: 'user_message', text: body } }); }, data.batches.at(-1).body);
-    await page.getByRole('button', { name: '核实发送结果', exact: true }).click();
-    await page.waitForFunction(() => document.querySelectorAll('[data-ca-card]').length === 0);
+  await check('reload restores drafts into the fresh composer', async () => {
+    await page.reload();
+    await page.waitForSelector('[data-ca-scope]');
+    await page.waitForFunction(() => document.querySelectorAll('[data-ca-marker]').length >= 1);
+    await pill().waitFor({ state: 'visible' });
+    assert.equal(await page.evaluate(() => window.fixture.attachmentCount('a1')), 1);
   });
-  await annotate('m1', '跨格式选择 的文本', '跨格式的解释');
   await mkdir('docs/evidence', { recursive: true });
   await page.screenshot({ path: 'docs/evidence/desktop-annotations.png' });
   await page.evaluate(() => { document.body.style.background = '#18181b'; document.body.style.color = '#f4f4f5'; document.querySelector('.composer').style.background = '#252529'; document.querySelectorAll('article').forEach(el => el.style.background = '#252529'); });
-  await page.waitForTimeout(600); await page.screenshot({ path: 'docs/evidence/desktop-annotations-dark.png' });
-  await check('cleanup removes UI and restores client method', async () => {
-    await page.evaluate(() => cleanupAnnotations());
+  await page.waitForTimeout(400); await page.screenshot({ path: 'docs/evidence/desktop-annotations-dark.png' });
+  await check('cleanup removes overlay, tags and registrations', async () => {
+    await page.evaluate(() => window.cleanupAnnotations());
     assert.equal(await page.locator('[data-ca-owned]').count(), 0);
-    assert.equal(await page.evaluate(() => fixtureClient.sendAgentMessage === fixtureOriginalSend), true);
+    assert.equal(await page.locator('[data-ca-scope]').count(), 0);
+    assert.equal(await pill().count(), 0);
     assert.deepEqual(errors, []);
+    assert.deepEqual(await page.evaluate(() => window.__toastErrors), []);
   });
   await writeFile('docs/evidence/browser-results.json', JSON.stringify({ passed: count, pageErrors: errors, date: new Date().toISOString() }, null, 2));
 } catch (error) {
-  console.log(await page.evaluate(() => ({ body: document.body.innerText.slice(-3000), data: localStorage.getItem('paseo.chat-annotations.v1'), calls: window.fixture?.calls, errors: [] })));
+  console.error('Captured page errors:', errors);
+  console.log(await page.evaluate(() => ({ body: document.body.innerText.slice(-3000), data: localStorage.getItem('paseo.chat-annotations.v2'), calls: window.fixture?.calls, errors: [] })));
   throw error;
 } finally { await browser.close(); await new Promise(resolve => server.close(resolve)); }
