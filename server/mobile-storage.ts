@@ -20,18 +20,17 @@ export class MobileStorage {
     let raw: string | null = null;
     try { raw = await readFile(file, 'utf8'); } catch (e) { if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e; }
     const previous = raw;
-    const store = new AnnotationStore({ read: () => raw, write: value => { raw = value; } }, randomUUID, Date.now, false);
+    const store = new AnnotationStore({ read: () => raw, write: value => { raw = value; } }, randomUUID, Date.now);
     if (request.op === 'add') store.add(request.scope, request.anchor, request.question);
     else if (request.op === 'update') store.update(request.scope, request.id, request.revision, request.question);
     else if (request.op === 'remove') store.remove(request.scope, request.id, request.revision);
-    else if (request.op === 'begin') store.begin(request.scope, request.text);
-    else if (request.op === 'finish') store.finish(request.id, request.state);
+    else if (request.op === 'clear') store.clear(request.scope);
     if (raw !== previous) {
       await mkdir(this.folder, { recursive: true });
       const temporary = `${file}.${randomUUID()}.tmp`;
       try { await writeFile(temporary, raw!, 'utf8'); await rename(temporary, file); }
       catch (error) { await unlink(temporary).catch(() => {}); throw error; }
     }
-    return raw ?? JSON.stringify({ version: 1, notes: [], batches: [] });
+    return raw ?? JSON.stringify({ version: 2, notes: [], batchIds: {}, attachmentRevisions: {} });
   }
 }

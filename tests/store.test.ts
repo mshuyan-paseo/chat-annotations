@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { AnnotationStore, type Persistence } from '../client/store.ts';
+import { AnnotationStore, type Persistence } from '../shared/store.ts';
 const scope = { serverId: 's1', agentId: 'a1', workspaceId: 'w1' };
 const anchor = { messageId: 'm1', rowId: 'r1', start: 0, end: 2, quote: '原文', prefix: '', suffix: '后文' };
 function setup() {
@@ -14,26 +14,42 @@ test('persists order and isolates the complete host/workspace/agent scope', () =
   store.add({ ...scope, serverId: 'other' }, anchor, '其他主机');
   assert.deepEqual(new AnnotationStore(disk).list(scope).map(n => n.question), ['第一问', '第二问']);
 });
-test('acceptance consumes only the snapshot revision; sent notes can be edited again', () => {
+test('one batch id per draft session survives edits and resets after the last removal', () => {
   const { store } = setup();
-  const first = store.add(scope, anchor, '第一问'); const second = store.add(scope, anchor, '第二问');
-  const batch = store.begin(scope, '继续');
-  store.update(scope, first.id, first.revision, '新问题'); store.finish(batch.id, 'accepted');
-  assert.deepEqual(store.drafts(scope).map(n => n.question), ['新问题']);
-  store.update(scope, second.id, second.revision, '再问一次');
-  assert.deepEqual(store.drafts(scope).map(n => n.question), ['新问题', '再问一次']);
+  const first = store.add(scope, anchor, '第一问');
+  const batchId = store.batchId(scope);
+  assert.ok(batchId);
+  store.update(scope, first.id, first.revision, '新问题');
+  const second = store.add(scope, anchor, '第二问');
+  assert.equal(store.batchId(scope), batchId);
+  store.remove(scope, first.id, 2);
+  assert.equal(store.batchId(scope), batchId);
+  store.remove(scope, second.id, second.revision);
+  assert.equal(store.batchId(scope), undefined);
+  store.add(scope, anchor, '重新开始');
+  assert.notEqual(store.batchId(scope), batchId);
 });
-test('unknown and queued batches survive reload and block duplicate submission', () => {
-  for (const state of ['unknown', 'queued'] as const) {
-    const { store, disk } = setup(); store.add(scope, anchor, '问题');
-    const batch = store.begin(scope, ''); store.finish(batch.id, state);
-    const restored = new AnnotationStore(disk);
-    assert.equal(restored.pending(scope)?.state, state);
-    assert.throws(() => restored.begin(scope, ''), /核实|等待/);
-    assert.equal(restored.drafts(scope).length, 1);
-    restored.finish(batch.id, 'accepted'); assert.equal(restored.drafts(scope).length, 0);
-    assert.equal(restored.pending(scope), undefined);
-  }
+test('clear drops every draft of one scope and keeps other scopes', () => {
+  const { store } = setup();
+  store.add(scope, anchor, '第一问'); store.add(scope, anchor, '第二问');
+  store.add({ ...scope, agentId: 'a2' }, anchor, '其他会话');
+  store.clear(scope);
+  assert.deepEqual(store.drafts(scope), []);
+  assert.equal(store.batchId(scope), undefined);
+  assert.equal(store.drafts({ ...scope, agentId: 'a2' }).length, 1);
+  store.clear(scope); // idempotent
+});
+test('submission text tracks drafts and attachment revisions advance on every change', () => {
+  const { store } = setup();
+  assert.equal(store.submissionText(scope), undefined);
+  const first = store.add(scope, anchor, '第一问');
+  const revisionAfterAdd = store.attachmentRevision(scope);
+  assert.ok(store.submissionText(scope)!.includes('第一问'));
+  store.update(scope, first.id, first.revision, '修改后的问题');
+  assert.ok(store.attachmentRevision(scope) > revisionAfterAdd);
+  assert.ok(store.submissionText(scope)!.includes('修改后的问题'));
+  store.clear(scope);
+  assert.equal(store.submissionText(scope), undefined);
 });
 test('persistence failure rolls back; corrupt data is never overwritten', () => {
   const { store, disk } = setup(); store.add(scope, anchor, '问题');
@@ -50,4 +66,11 @@ test('a stale window cannot overwrite changes made by another window', () => {
   store.add(scope, anchor, '另一个窗口的批注');
   assert.throws(() => stale.add(scope, anchor, '旧窗口的修改'), /另一个窗口/);
   assert.equal(new AnnotationStore(disk).list(scope)[0].question, '另一个窗口的批注');
+});
+test('stale revisions are rejected on update and remove', () => {
+  const { store } = setup();
+  const note = store.add(scope, anchor, '问题');
+  store.update(scope, note.id, note.revision, '新问题');
+  assert.throws(() => store.update(scope, note.id, note.revision, '旧修改'), /重新打开/);
+  assert.throws(() => store.remove(scope, note.id, note.revision), /重新打开/);
 });
