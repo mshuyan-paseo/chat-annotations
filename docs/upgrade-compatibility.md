@@ -1,16 +1,27 @@
 # Upgrade compatibility
 
-The selection-menu integration in the official clients is a private runtime surface. The plugin SDK does not expose selected text or custom edit-menu items, so no plugin can guarantee that this private surface will remain unchanged across every future client release.
+v0.2.0 is built entirely on public Paseo plugin APIs: `addAttachmentSource`,
+`addComposerPillItem`, `useComposers` / `client.composers`, timeline
+transformer/renderer, and `@getpaseo/plugin/client/ui`. The v0.1.x private
+surfaces (React Fiber traversal, internal hook state, `sendAgentMessage`
+hijacking, native `contextMenuItems` injection, DOM polling) are removed.
 
-The manifest supports Paseo `>=0.15.0`. This makes the current client version the minimum and keeps every newer client version eligible up to the point where a future incompatible contract requires an explicit upper bound.
+The manifest requires Paseo `>=0.20.3`, the release whose attachment contract
+was verified against the installed client and daemon:
 
-The plugin therefore uses three layers:
+- Running sessions accept an empty prompt when attachments are present; the
+  send button and Enter both use the official submit path.
+- Plugin attachments travel as `plugin_resource`, are converted to
+  `{ type: "text", text: item.text }` for the model, and render as removable
+  pills in the composer and as attachment labels in chat history.
+- `composers({ agentId })` resolves the composer even when its tab is not
+  focused, so selection menus outside the composer can attach.
 
-1. Keep storage, RPC contracts, composer pills, screens, and timeline renderers on public Paseo plugin APIs.
-2. Detect Markdown selection hosts at runtime and patch every text segment that advertises `contextMenuItems`.
-3. Keep the composer pill hidden whenever the annotation draft count is zero. The Command Center item "手动添加批注" remains available as the stable fallback when a future client changes the private Markdown selection surface.
-
-The fallback does not depend on Markdown internals. The user can paste the selected quote, add a question, and send it through the existing annotation store and original composer callback.
+Web selection reading still uses DOM APIs (guarded, web-only file) because the
+SDK exposes no selected-text API; it relies on the stable `data-message-id` /
+`data-history-row-id` row attributes and tags panes from public pill props.
+If a future client changes those attributes, selection attribution degrades
+to "no annotation menu" rather than misattributing quotes.
 
 ## Upgrade check
 
@@ -22,10 +33,9 @@ Run these steps after any Paseo upgrade:
 4. Run `npm test`.
 5. Run `npm run test:native-ui`.
 6. Run `npm run test:browser`.
-7. Run `paseo plugin reload chat-annotations`.
-8. Confirm `paseo plugin ls chat-annotations --json` reports `running`.
-9. On iOS and Android, verify both the native selection menu and the Command Center manual fallback.
-10. Check `paseo plugin logs chat-annotations --json` for `selection-item-pressed`.
-11. Confirm the composer pill is absent at zero annotations and appears after the first annotation is saved.
-
-Do not make the empty composer pill visible as an upgrade fallback. Keep the manual fallback in the Command Center so zero-annotation UI remains clean.
+7. Reinstall/reload the plugin through the master-controlled release flow.
+8. On desktop Web and Electron, verify selection → annotation → attachment →
+   send (with and without body text), external attachment removal, and reload
+   restore.
+9. On iOS and Android, verify the message-level annotation entry, streaming
+   skip, the pill manager, and the Command Center manual fallback.
