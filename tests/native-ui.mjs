@@ -2,17 +2,19 @@ import { build } from 'esbuild';
 import { chromium } from 'playwright';
 import { createServer } from 'node:http';
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
 
 // Real React lifecycle with a native host double. Verifies the public-contract
-// native flow: streaming transform skip, message-level annotation entry,
-// attachment sync both ways, manager editing and the manual fallback screen.
+// native flow (streaming skip, message entry, attachment sync both ways,
+// manager, manual fallback) plus the isolated private-surface selection menu:
+// present -> “批注” item appears and a selected fragment creates an annotation
+// through the official attachment sync; absent/broken -> silent degradation.
 const host = `
 import React, { forwardRef, useState, useSyncExternalStore } from 'react';
 import { createPortal } from 'react-dom';
 import { AnnotationStore } from './shared/store.ts';
 
 export const Platform = { OS: 'ios', Version: 'test' };
+const menuMode = new URLSearchParams(location.search).get('menu') ?? 'present';
 const flat = style => Array.isArray(style) ? Object.assign({}, ...style.map(flat)) : typeof style === 'function' ? flat(style({ pressed: false })) : typeof style === 'object' ? style : {};
 export const View = forwardRef(function View({ children, style, ...rest }, ref) {
   return <div ref={ref} style={flat(style)} role={rest.accessibilityRole} aria-label={rest.accessibilityLabel}>{children}</div>;
@@ -22,7 +24,37 @@ export const Pressable = ({ children, style, onPress, disabled, accessibilityLab
   <div role={accessibilityRole ?? 'button'} aria-label={accessibilityLabel} onClick={disabled ? undefined : onPress} style={flat(style)}>{children}</div>
 );
 export const Icon = ({ name }) => <span data-icon={name} />;
-export const Markdown = ({ children }) => <div data-markdown="true">{children}</div>;
+
+// Markdown double: in 'present'/'broken' modes it exposes the private native
+// selection surface (viewConfig + canonical + setNativeProps) on a fake fiber
+// branch attached to the owning plugin View, exactly the shape the isolated
+// injector probes. In 'absent' mode nothing private is exposed.
+export const Markdown = ({ children }) => {
+  const attach = node => {
+    if (!node || menuMode === 'absent') return;
+    const owner = node.parentElement;
+    if (!owner || owner.__internalInstanceHandle) return;
+    const baseProps = { markdown: String(children), contextMenuItems: [], onContextMenuItemPress: undefined };
+    const canonical = {
+      publicInstance: {
+        setNativeProps(props) {
+          if (menuMode === 'broken') throw new Error('native props rejected');
+          node.__nativeProps = { ...(node.__nativeProps ?? {}), ...props };
+        },
+      },
+      viewConfig: { validAttributes: { contextMenuItems: true, onContextMenuItemPress: true } },
+      currentProps: baseProps,
+    };
+    const hostFiber = { memoizedProps: baseProps, stateNode: { canonical }, child: null, sibling: null };
+    const probe = { return: null, child: hostFiber, stateNode: {} };
+    hostFiber.return = probe;
+    const root = { stateNode: {} }; root.stateNode.current = root;
+    probe.return = root;
+    owner.__internalInstanceHandle = probe;
+    node.__canonical = canonical;
+  };
+  return <div ref={attach} data-markdown="true">{children}</div>;
+};
 export const ScrollView = ({ children }) => <div style={{ display: 'flex', overflowX: 'auto' }}>{children}</div>;
 export const Modal = ({ open, title, children }) => open ? createPortal(<div role="dialog" aria-label={title}>{children}</div>, document.body) : null;
 Modal.Content = ({ children }) => <div>{children}</div>;
@@ -79,6 +111,12 @@ window.nativeRemoveAttachment = () => {
   const state = composerState('a1');
   const item = state.attachments[0];
   if (item) { state.attachments = state.attachments.filter(a => a !== item); emit(); }
+};
+window.nativeMenuItems = () => document.querySelector('[data-markdown]')?.__nativeProps?.contextMenuItems ?? [];
+window.nativeSelect = (selectedText, start, end) => {
+  const handler = document.querySelector('[data-markdown]')?.__nativeProps?.onContextMenuItemPress;
+  if (!handler) throw new Error('no injected selection handler');
+  handler({ nativeEvent: { itemText: '批注', selectedText, selectionStart: start, selectionEnd: end } });
 };
 
 // ---- registrations ----
@@ -160,16 +198,22 @@ const bundle = await build({
 const server = createServer((request, response) => { response.setHeader('Content-Type', 'text/html; charset=utf-8'); response.end('<meta charset="utf-8"><div id="root"></div><script>' + bundle.outputFiles[0].text.replaceAll('</script', '<\\/script') + '</script>'); });
 await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
 const browser = await chromium.launch({ channel: 'msedge', headless: true });
-const page = await browser.newPage();
-const errors = [];
-page.on('pageerror', error => errors.push(error.stack ?? error.message));
-page.on('console', msg => { if (msg.type() === 'error') errors.push(msg.text()); });
-page.setDefaultTimeout(7000);
+const url = 'http://127.0.0.1:' + server.address().port;
 let count = 0;
 async function check(name, fn) { await fn(); console.log(`PASS ${++count}: ${name}`); }
-const pill = () => page.getByRole('button', { name: '聊天批注', exact: true });
+async function openPage(query = '') {
+  const page = await browser.newPage();
+  const errors = [], warnings = [];
+  page.on('pageerror', error => errors.push(error.stack ?? error.message));
+  page.on('console', msg => { if (msg.type() === 'error') errors.push(msg.text()); if (msg.type() === 'warning') warnings.push(msg.text()); });
+  page.setDefaultTimeout(7000);
+  await page.goto(url + query);
+  return { page, errors, warnings };
+}
+const pillOf = page => page.getByRole('button', { name: '聊天批注', exact: true });
 try {
-  await page.goto('http://127.0.0.1:' + server.address().port);
+  // ---- private selection surface present ----
+  const { page, errors, warnings } = await openPage();
   await check('streaming messages skip the plugin transform; complete messages convert', async () => {
     const result = await page.evaluate(() => {
       const transformer = window.nativeTransformers[0];
@@ -185,44 +229,47 @@ try {
     assert.equal(result.complete.items[0].data.text, '流式中的文本');
     assert.equal(result.noMessageId, undefined);
   });
-  await check('zero annotations keep the pill hidden; message entry renders with Markdown', async () => {
-    await page.waitForSelector('[data-markdown]');
-    assert.equal(await pill().count(), 0);
+  await check('private surface present: selection menu gains the annotation item', async () => {
+    await page.waitForFunction(() => window.nativeMenuItems().some(item => item.text === '批注'));
+    assert.equal(await pillOf(page).count(), 0);
     assert.equal(await page.evaluate(() => window.nativeAttachmentCount()), 0);
     assert.ok(await page.getByRole('button', { name: '批注这条消息' }).isVisible());
+    assert.deepEqual(warnings, []);
   });
-  await check('message annotation creates the aggregate attachment through the host RPC', async () => {
-    await page.getByRole('button', { name: '批注这条消息' }).click();
-    await page.getByRole('textbox', { name: '批注问题' }).fill('第一条中文批注');
+  await check('selected fragment creates an annotation through the official attachment sync', async () => {
+    await page.evaluate(() => window.nativeSelect('第一段', 5, 8));
+    await page.getByRole('textbox', { name: '批注问题' }).fill('选区片段的问题');
     await page.getByRole('button', { name: '保存批注' }).click();
-    await pill().waitFor({ state: 'visible' });
-    assert.equal(await pill().textContent(), '批注 · 1');
+    await pillOf(page).waitFor({ state: 'visible' });
     assert.equal(await page.evaluate(() => window.nativeAttachmentCount()), 1);
     const items = await page.evaluate(() => window.nativeAttachmentItems());
-    assert.ok(items[0].text.includes('第一条中文批注'));
-    assert.ok(items[0].text.includes('历史回复的第一段内容。'));
+    assert.ok(items[0].text.includes('选区片段的问题'));
+    assert.ok(items[0].text.includes('第一段'));
+    assert.ok(!items[0].text.includes('历史回复的第一段内容。'));
     assert.ok((await page.evaluate(() => window.nativeOps)).includes('add'));
+    // menu survives the re-render caused by the draft change
+    await page.waitForFunction(() => window.nativeMenuItems().some(item => item.text === '批注'));
   });
   await check('manager edits and deletes; deleting the last draft removes the attachment', async () => {
-    await pill().click();
-    await page.getByRole('button', { name: '调整批注：第一条中文批注' }).click();
+    await pillOf(page).click();
+    await page.getByRole('button', { name: '调整批注：选区片段的问题' }).click();
     await page.getByRole('textbox', { name: '批注问题' }).fill('修改后的批注');
     await page.getByRole('button', { name: '保存批注' }).click();
     await page.waitForFunction(() => window.nativeAttachmentItems()[0]?.text.includes('修改后的批注'));
     assert.equal(await page.evaluate(() => window.nativeAttachmentCount()), 1);
-    await pill().click();
+    await pillOf(page).click();
     await page.getByRole('button', { name: '调整批注：修改后的批注' }).click();
     await page.getByRole('button', { name: '删除批注' }).click();
-    await pill().waitFor({ state: 'hidden' });
+    await pillOf(page).waitFor({ state: 'hidden' });
     assert.equal(await page.evaluate(() => window.nativeAttachmentCount()), 0);
   });
   await check('external attachment removal clears drafts through the host clear op', async () => {
     await page.getByRole('button', { name: '批注这条消息' }).click();
     await page.getByRole('textbox', { name: '批注问题' }).fill('外部移除的问题');
     await page.getByRole('button', { name: '保存批注' }).click();
-    await pill().waitFor({ state: 'visible' });
+    await pillOf(page).waitFor({ state: 'visible' });
     await page.evaluate(() => window.nativeRemoveAttachment());
-    await pill().waitFor({ state: 'hidden' });
+    await pillOf(page).waitFor({ state: 'hidden' });
     await page.waitForFunction(() => window.nativeOps.includes('clear'));
     assert.equal(await page.evaluate(() => window.nativeAttachmentCount()), 0);
   });
@@ -232,22 +279,56 @@ try {
     await page.getByRole('button', { name: '添加手动批注' }).click();
     await page.getByRole('textbox', { name: '批注问题' }).fill('手动引用的问题');
     await page.getByRole('button', { name: '保存批注' }).click();
-    await pill().waitFor({ state: 'visible' });
+    await pillOf(page).waitFor({ state: 'visible' });
     const items = await page.evaluate(() => window.nativeAttachmentItems());
     assert.ok(items[0].text.includes('手动粘贴的引用'));
     assert.ok(items[0].text.includes('手动引用的问题'));
     assert.ok(await page.evaluate(() => window.commandCenterItems.includes('manual-annotation')));
   });
-  await check('cleanup removes registrations without page errors', async () => {
+  await check('cleanup removes registrations and restores native props without errors', async () => {
     await page.evaluate(() => window.stopNativeAnnotations());
     await page.waitForTimeout(300);
-    assert.equal(await pill().count(), 0);
+    assert.equal(await pillOf(page).count(), 0);
     assert.deepEqual(errors, []);
     assert.deepEqual(await page.evaluate(() => window.__toastErrors), []);
   });
-  console.log(`PASS native React lifecycle: ${count} checks (streaming skip, message entry, RPC-backed sync, manager, external removal, manual fallback)`);
+  await page.close();
+
+  // ---- private surface absent: silent degradation ----
+  const absent = await openPage('?menu=absent');
+  await check('private surface absent: no throw, one warn, fallback entries still work', async () => {
+    await absent.page.waitForSelector('[data-markdown]');
+    await absent.page.waitForTimeout(300);
+    assert.equal(await absent.page.evaluate(() => window.nativeMenuItems().length), 0);
+    assert.deepEqual(absent.errors, []);
+    assert.equal(absent.warnings.length, 1);
+    await absent.page.getByRole('button', { name: '批注这条消息' }).click();
+    await absent.page.getByRole('textbox', { name: '批注问题' }).fill('降级入口的问题');
+    await absent.page.getByRole('button', { name: '保存批注' }).click();
+    await pillOf(absent.page).waitFor({ state: 'visible' });
+    assert.equal(await absent.page.evaluate(() => window.nativeAttachmentCount()), 1);
+    assert.ok((await absent.page.evaluate(() => window.nativeAttachmentItems()))[0].text.includes('降级入口的问题'));
+    assert.equal(absent.warnings.length, 1, 'warn stays one-shot across renders');
+  });
+  await absent.page.close();
+
+  // ---- private surface broken: injection throws, still silent ----
+  const broken = await openPage('?menu=broken');
+  await check('private surface broken: injection failure degrades without affecting rendering or send', async () => {
+    await broken.page.waitForSelector('[data-markdown]');
+    await broken.page.waitForTimeout(300);
+    assert.deepEqual(broken.errors, []);
+    assert.equal(broken.warnings.length, 1);
+    assert.ok(await broken.page.getByRole('button', { name: '批注这条消息' }).isVisible());
+    await broken.page.getByRole('button', { name: '批注这条消息' }).click();
+    await broken.page.getByRole('textbox', { name: '批注问题' }).fill('注入失败后的问题');
+    await broken.page.getByRole('button', { name: '保存批注' }).click();
+    await pillOf(broken.page).waitFor({ state: 'visible' });
+    assert.equal(await broken.page.evaluate(() => window.nativeAttachmentCount()), 1);
+  });
+  await broken.page.close();
+  console.log(`PASS native React lifecycle: ${count} checks (streaming skip, selection menu present/absent/broken, official attachment sync, manager, external removal, manual fallback)`);
 } catch (error) {
-  console.error('Native ops:', await page.evaluate(() => window.nativeOps));
-  console.error('Page errors:', errors);
+  console.error('Page errors captured above; native ops:', error.message);
   throw error;
 } finally { await browser.close(); await new Promise(resolve => server.close(resolve)); }

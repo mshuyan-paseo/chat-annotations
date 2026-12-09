@@ -1,4 +1,4 @@
-import React, { useEffect, useSyncExternalStore } from 'react';
+import React, { useEffect, useRef, useSyncExternalStore } from 'react';
 import { Pressable, Text, View } from 'react-native';
 import { useAgent, type PluginClientContext, type PluginScreenProps, type PluginTimelineItemProps } from '@getpaseo/plugin/client';
 import { Icon, Markdown, ScrollView, TextInput } from '@getpaseo/plugin/client/ui';
@@ -6,6 +6,7 @@ import { z } from 'zod';
 import { scopeKey, type Anchor, type Scope } from '../shared/model.ts';
 import { getRuntime } from './runtime.ts';
 import { openEditor } from './editor-state.ts';
+import { attachSelectionMenu, type SelectionMenuHandle } from './native-selection-menu.ts';
 
 const messageSchema = z.object({ messageId: z.string(), text: z.string() });
 type MessageData = z.infer<typeof messageSchema>;
@@ -27,11 +28,27 @@ function Message(props: PluginTimelineItemProps<MessageData>) {
   const scope: Scope = { serverId: props.host.id, agentId: props.agentId, workspaceId: workspaceId ?? '' };
   const session = runtime.registry.get(scope);
   useSyncExternalStore(session.subscribe, () => session.revision);
+  const viewRef = useRef<any>(null);
+  const menuRef = useRef<SelectionMenuHandle | undefined>(undefined);
+  const selectRef = useRef<(selection: { start: number; end: number; quote: string }) => void>(() => {});
+  selectRef.current = selection => openEditor(scope, {
+    messageId: props.item.data.messageId, rowId: '',
+    start: selection.start, end: selection.end, quote: selection.quote, prefix: '', suffix: '',
+  });
   useEffect(() => { if (workspaceId) void session.load().catch(() => { /* surfaced through session.error */ }); }, [session, workspaceId]);
+  // Render-driven (no polling): attach on first usable render, re-sync on later
+  // renders; the private-surface module degrades silently when unavailable.
+  useEffect(() => {
+    if (!workspaceId) return;
+    const onSelect = (selection: { start: number; end: number; quote: string }) => selectRef.current(selection);
+    if (!menuRef.current) menuRef.current = attachSelectionMenu(viewRef.current, onSelect);
+    else menuRef.current.resync(onSelect);
+  });
+  useEffect(() => () => { menuRef.current?.cleanup(); menuRef.current = undefined; }, []);
   if (!workspaceId) return <Markdown>{props.item.data.text}</Markdown>;
   const notes = session.store.drafts(scope).filter(note => note.anchor.messageId === props.item.data.messageId);
   const annotate = () => openEditor(scope, messageAnchor(props.item.data));
-  return <View style={{ gap: 6 }}>
+  return <View ref={viewRef} collapsable={false} style={{ gap: 6 }}>
     <Markdown>{props.item.data.text}</Markdown>
     <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8, alignItems: 'center' }}>
       {notes.map(note => <Pressable key={note.id} accessibilityRole="button" accessibilityLabel={`打开批注：${note.question}`} onPress={() => openEditor(scope, note.anchor, note)} style={{ padding: 5, borderRadius: 7, backgroundColor: props.theme.colors.surface1 }}>
