@@ -1,10 +1,35 @@
 # Upgrade compatibility
 
-v0.2.0 is built entirely on public Paseo plugin APIs: `addAttachmentSource`,
+v0.2.0 is built on public Paseo plugin APIs: `addAttachmentSource`,
 `addComposerPillItem`, `useComposers` / `client.composers`, timeline
 transformer/renderer, and `@getpaseo/plugin/client/ui`. The v0.1.x private
-surfaces (React Fiber traversal, internal hook state, `sendAgentMessage`
-hijacking, native `contextMenuItems` injection, DOM polling) are removed.
+surfaces for sending (React Fiber composer discovery, internal hook state,
+`sendAgentMessage` hijacking, DOM polling) are removed and stay removed.
+
+One private surface remains, by explicit user decision: the native
+selection-menu “批注” item on phones. It is isolated in
+`client/native-selection-menu.ts` (the only file allowed to touch private
+internals) and depends on:
+
+1. React internal instance handles on host views
+   (`__internalInstanceHandle`, `_internalInstanceHandle`,
+   `_internalFiberInstanceHandleDEV`, `_reactInternals`) and internal tree
+   fields, to locate the plugin-owned message branch.
+2. RN Fabric internals (`nativeFabricUIManager.setNativeProps`,
+   `stateNode.node`, `stateNode.canonical.currentProps/viewConfig`) to apply
+   and track injected props.
+3. The host Markdown native view's `contextMenuItems` /
+   `onContextMenuItemPress` props; the public SDK `Markdown` accepts only
+   `children`, so no public API can add a selection-menu item.
+
+Risk and degradation: any of these surfaces may change in a future client.
+The injector feature-detects them; when absent, misshapen, or throwing, it
+gives up silently (one `console.warn` per plugin load) without affecting
+message rendering, text selection itself, or sending. Users keep the
+message-level “批注” button and the manual-quote fallback. Injection is
+re-synced on plugin component renders only (no polling); a host-side prop
+reset that does not re-render the plugin row can temporarily hide the menu
+item until the next render.
 
 The manifest requires Paseo `>=0.20.3`, the release whose attachment contract
 was verified against the installed client and daemon:
@@ -37,5 +62,10 @@ Run these steps after any Paseo upgrade:
 8. On desktop Web and Electron, verify selection → annotation → attachment →
    send (with and without body text), external attachment removal, and reload
    restore.
-9. On iOS and Android, verify the message-level annotation entry, streaming
-   skip, the pill manager, and the Command Center manual fallback.
+9. On iOS and Android, verify the native selection menu shows “批注” on a
+   completed message and a selected fragment creates an annotation; verify the
+   message-level annotation entry, streaming skip, the pill manager, and the
+   Command Center manual fallback. If the selection menu item is missing after
+   an upgrade, check the plugin log for the one-shot degradation warning and
+   inspect `client/native-selection-menu.ts` against the new client's private
+   shapes; the fallback entries must keep working regardless.
