@@ -1,7 +1,7 @@
 {
   "id": "chat-annotations",
   "name": "聊天批注",
-  "description": "v0.1.4 · 聊天选字批注，经官方输入框附件合并发送；桌面与手机端均基于公开插件 API。",
+  "description": "v0.2.0 · 聊天选字批注，经官方输入框附件合并发送；桌面与手机端均基于公开插件 API。",
   "requirements": {
     "paseo": ">=0.20.3"
   }
