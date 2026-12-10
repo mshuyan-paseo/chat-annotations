@@ -28,6 +28,7 @@ async function check(name, fn) { await fn(); console.log(`PASS ${++count}: ${nam
 async function annotate(message, quote, question, occurrence = 0) {
   const pos = await page.evaluate(({ message, quote, occurrence }) => {
     const el = document.querySelector(`[data-message-id="${message}"]`);
+    el.scrollIntoView({ block: 'center' });
     const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT); const nodes = [];
     for (let n; n = walker.nextNode();) nodes.push(n);
     const all = nodes.map(n => n.textContent).join(''); let start = -1;
@@ -64,6 +65,7 @@ try {
     await page.waitForFunction(() => document.querySelectorAll('[data-ca-marker]').length === 2);
     await pill().waitFor({ state: 'visible' });
     assert.equal(await pill().textContent(), '批注 · 2');
+    await page.waitForFunction(() => window.fixture.attachmentCount('a1') === 1);
     assert.equal(await page.evaluate(() => window.fixture.attachmentCount('a1')), 1);
     const items = await attachmentItems();
     assert.equal(items[0].identifier, '批注 · 2');
@@ -97,6 +99,7 @@ try {
     assert.ok(call.attachments[0].item.text.includes('管理面板改过的问题'));
     assert.ok(call.attachments[0].item.text.includes('第二问'));
     await page.waitForFunction(() => document.querySelectorAll('[data-ca-marker]').length === 0);
+    await pill().waitFor({ state: 'detached' });
     assert.equal(await pill().count(), 0);
     assert.equal(await page.evaluate(() => window.fixture.attachmentCount('a1')), 0);
     const stored = await page.evaluate(() => JSON.parse(localStorage.getItem('paseo.chat-annotations.v2')));
@@ -104,6 +107,9 @@ try {
   });
   await check('annotation-only send keeps the empty body and uses the native send button', async () => {
     await annotate('m2', '第二个批注', '只有批注');
+    // The host publishes the attachment asynchronously; the send button turns
+    // enabled on the rendered frame, exactly like the real composer.
+    await page.waitForFunction(() => window.fixture.attachmentCount('a1') === 1);
     assert.equal(await page.locator('textarea[data-composer-input]').inputValue(), '');
     const send = page.getByRole('button', { name: 'Send message', exact: true });
     assert.equal(await send.isEnabled(), true);
@@ -113,6 +119,7 @@ try {
     assert.equal(call.text, '');
     assert.ok(call.attachments[0].item.text.includes('只有批注'));
     await page.waitForFunction(() => document.querySelectorAll('[data-ca-marker]').length === 0);
+    await pill().waitFor({ state: 'detached' });
     assert.equal(await pill().count(), 0);
   });
   await check('external attachment removal clears the plugin drafts', async () => {
@@ -120,6 +127,7 @@ try {
     await page.waitForFunction(() => window.fixture.attachmentCount('a1') === 1);
     await page.evaluate(() => window.fixture.removePluginAttachment('a1'));
     await page.waitForFunction(() => document.querySelectorAll('[data-ca-marker]').length === 0);
+    await pill().waitFor({ state: 'detached' });
     assert.equal(await pill().count(), 0);
     const stored = await page.evaluate(() => JSON.parse(localStorage.getItem('paseo.chat-annotations.v2')));
     assert.deepEqual(stored.notes, []);
@@ -133,7 +141,9 @@ try {
     assert.equal(await page.evaluate(() => window.fixture.attachmentCount('a2')), 0);
     await page.evaluate(() => window.fixture.switchAgent('a1'));
     await page.waitForFunction(() => document.querySelectorAll('[data-ca-marker]').length === 1);
+    await pill().waitFor({ state: 'visible' });
     assert.equal(await pill().textContent(), '批注 · 1');
+    await page.waitForFunction(() => window.fixture.attachmentCount('a1') === 1);
     assert.equal(await page.evaluate(() => window.fixture.attachmentCount('a1')), 1);
   });
   await check('KaTeX hidden nodes never enter quotes; endpoints inside math clamp', async () => {
@@ -194,16 +204,72 @@ try {
     await page.waitForSelector('[data-ca-scope]');
     await page.waitForFunction(() => document.querySelectorAll('[data-ca-marker]').length >= 1);
     await pill().waitFor({ state: 'visible' });
+    await page.waitForFunction(() => window.fixture.attachmentCount('a1') === 1);
     assert.equal(await page.evaluate(() => window.fixture.attachmentCount('a1')), 1);
+  });
+  await check('dual host: B owns its selection; A never intercepts or receives B data', async () => {
+    await page.evaluate(() => window.fixture.mountHostB());
+    await page.waitForSelector('[data-host-panel="s2"][data-ca-scope]');
+    const owners = await page.evaluate(() => ({
+      a: document.querySelector('[data-host-panel="s1"]').dataset.caOwner,
+      b: document.querySelector('[data-host-panel="s2"]').dataset.caOwner,
+    }));
+    assert.ok(owners.a, 'host A pane carries an owner id');
+    assert.ok(owners.b, 'host B pane carries an owner id');
+    assert.notEqual(owners.a, owners.b, 'the two instances own distinct pane marks');
+    // Right-click save inside host B: the earlier-registered host A listener
+    // must NOT intercept; B's pill and B's composer attachment both appear.
+    await annotate('n1', '主机B的第一段原文', 'B主机的问题');
+    const pillB = page.locator('[data-host-panel="s2"]').getByRole('button', { name: '聊天批注', exact: true });
+    await pillB.waitFor({ state: 'visible' });
+    assert.equal(await pillB.textContent(), '批注 · 1');
+    await page.waitForFunction(() => window.fixture.attachmentCount('a1', 's2') === 1);
+    const itemsB = await page.evaluate(() => window.fixture.attachmentItems('a1', 's2'));
+    assert.ok(itemsB[0].text.includes('B主机的问题'));
+    assert.ok(!itemsB[0].text.includes('复制前的问题'));
+    // Host A keeps exactly its own pre-reload draft and attachment.
+    assert.equal(await page.evaluate(() => window.fixture.attachmentCount('a1', 's1')), 1);
+    const itemsA = await page.evaluate(() => window.fixture.attachmentItems('a1', 's1'));
+    assert.ok(itemsA[0].text.includes('复制前的问题'));
+    assert.ok(!itemsA[0].text.includes('B主机的问题'));
+    assert.equal(await page.locator('[data-host-panel="s1"]').getByRole('button', { name: '聊天批注', exact: true }).textContent(), '批注 · 1');
+    const stored = await page.evaluate(() => JSON.parse(localStorage.getItem('paseo.chat-annotations.v2')));
+    assert.equal(stored.notes.filter(n => n.serverId === 's2').length, 1);
+    assert.equal(stored.notes.filter(n => n.serverId === 's1').length, 1);
+    // Marks render only for messages inside the scroll viewport (by design);
+    // n1 is centered right now, so B's own marker must be present.
+    await page.waitForFunction(() => !!document.querySelector('[data-ca-marker][aria-label="打开批注：B主机的问题"]'));
+  });
+  await check('dual host: A saves afterwards without a same-window storage conflict', async () => {
+    await annotate('m1', '第一段原文', 'A主机后续的问题');
+    const pillA = page.locator('[data-host-panel="s1"]').getByRole('button', { name: '聊天批注', exact: true });
+    await page.waitForFunction(() => document.querySelector('[data-host-panel="s1"] button[aria-label="聊天批注"]')?.textContent === '批注 · 2');
+    assert.equal(await pillA.textContent(), '批注 · 2');
+    await page.waitForFunction(() => window.fixture.attachmentCount('a1', 's1') === 1);
+    const itemsA = await page.evaluate(() => window.fixture.attachmentItems('a1', 's1'));
+    assert.ok(itemsA[0].text.includes('A主机后续的问题'));
+    assert.ok(itemsA[0].text.includes('复制前的问题'));
+    // The save succeeded: no conflict popup left open, no error toast.
+    assert.equal(await page.locator('.ca-popup').count(), 0);
+    assert.deepEqual(await page.evaluate(() => window.__toastErrors), []);
+    // Host B is untouched by A's write (same-window storage sync, no clobber).
+    assert.equal(await page.evaluate(() => window.fixture.attachmentCount('a1', 's2')), 1);
+    assert.equal(await page.locator('[data-host-panel="s2"]').getByRole('button', { name: '聊天批注', exact: true }).textContent(), '批注 · 1');
+    const stored = await page.evaluate(() => JSON.parse(localStorage.getItem('paseo.chat-annotations.v2')));
+    assert.equal(stored.notes.filter(n => n.serverId === 's1').length, 2);
+    assert.equal(stored.notes.filter(n => n.serverId === 's2').length, 1);
+    await page.waitForFunction(() => !!document.querySelector('[data-ca-marker][aria-label="打开批注：A主机后续的问题"]'));
   });
   await mkdir('docs/evidence', { recursive: true });
   await page.screenshot({ path: 'docs/evidence/desktop-annotations.png' });
   await page.evaluate(() => { document.body.style.background = '#18181b'; document.body.style.color = '#f4f4f5'; document.querySelector('.composer').style.background = '#252529'; document.querySelectorAll('article').forEach(el => el.style.background = '#252529'); });
   await page.waitForTimeout(400); await page.screenshot({ path: 'docs/evidence/desktop-annotations-dark.png' });
   await check('cleanup removes overlay, tags and registrations', async () => {
-    await page.evaluate(() => window.cleanupAnnotations());
+    await page.evaluate(() => { window.cleanupAnnotations(); window.fixture.cleanupHostB(); });
+    await page.waitForFunction(() => document.querySelectorAll('[data-ca-owned]').length === 0);
     assert.equal(await page.locator('[data-ca-owned]').count(), 0);
     assert.equal(await page.locator('[data-ca-scope]').count(), 0);
+    await pill().waitFor({ state: 'detached' });
     assert.equal(await pill().count(), 0);
     assert.deepEqual(errors, []);
     assert.deepEqual(await page.evaluate(() => window.__toastErrors), []);

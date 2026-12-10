@@ -1,21 +1,20 @@
 import React, { useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import contribute from '../index.client.ts';
-import { controls, client, PillHost, composerFor } from 'browser-test-host';
+import { controls, client, createClient, PillHost } from 'browser-test-host';
 
-function Composer({ agentId }) {
+function Composer({ agentId, hostId = 's1', fixed = true }) {
   const [value, change] = useState('');
   React.useSyncExternalStore(listener => { controls.listeners.add(listener); return () => controls.listeners.delete(listener); }, () => controls.revision);
-  const composer = composerFor(agentId);
-  const state = controls.composers.get(agentId);
+  const state = controls.composerState(agentId, hostId);
   const sendable = !!value.trim() || state.attachments.length > 0;
   const send = () => {
     if (!sendable) return;
-    controls.calls.push({ agentId, text: value.trim(), attachments: state.attachments });
+    controls.calls.push({ agentId, hostId, text: value.trim(), attachments: state.attachments });
     // Official post-send behavior: Paseo clears the prompt and the attachments.
-    change(''); state.attachments = []; controls.revision++; controls.listeners.forEach(listener => listener());
+    change(''); state.attachments = []; state.pending = []; controls.revision++; controls.listeners.forEach(listener => listener());
   };
-  return <div data-testid="message-input-root" className="composer">
+  return <div data-testid="message-input-root" className="composer" style={fixed ? undefined : { position: 'static', width: 'auto', boxShadow: 'none', marginTop: 16 }}>
     <textarea data-composer-input="true" aria-label="消息正文" value={value} onChange={e => change(e.target.value)} onKeyDown={e => {
       if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); send(); }
     }} />
@@ -23,13 +22,13 @@ function Composer({ agentId }) {
       <span>附件：{state.attachments.length}</span>
       <button aria-label="Send message" disabled={!sendable} onClick={send}>↑</button>
     </div>
-    <PillHost agentId={agentId} />
+    <PillHost agentId={agentId} hostId={hostId} />
   </div>;
 }
 function AgentPanel({ agentId }) {
   const [mounted, setMounted] = useState(true);
   controls.toggleMessage = () => setMounted(v => !v);
-  return <main>
+  return <main data-host-panel="s1">
     <h1>聊天批注测试会话</h1>
     <div data-testid="agent-chat-scroll">
       {mounted && <div data-history-row-id="r1"><article data-message-id="m1" data-testid="assistant-message"><p>这里是第一段原文。这里有重复内容，接着还是重复内容。</p><p>第二段包含 <strong>跨格式选择</strong> 的文本。</p></article></div>}
@@ -39,10 +38,32 @@ function AgentPanel({ agentId }) {
     <Composer agentId={agentId} />
   </main>;
 }
+// Second host in the SAME window: its own contribute instance, chat panel and
+// composer, registered after host A.
+function HostBPanel() {
+  return <main data-host-panel="s2">
+    <h1>主机 B 测试会话</h1>
+    <div data-testid="agent-chat-scroll">
+      <div data-history-row-id="br1"><article data-message-id="n1" data-testid="assistant-message"><p>主机B的第一段原文，用于双主机隔离验证。</p></article></div>
+      <div data-history-row-id="br2"><article data-message-id="n2" data-testid="assistant-message"><p>主机B的另一条消息，供后续批注使用。</p></article></div>
+    </div>
+    <Composer agentId="a1" hostId="s2" fixed={false} />
+  </main>;
+}
 function App() {
   const [agent, setAgent] = useState('a1');
+  const [hostB, setHostB] = useState(false);
   controls.switchAgent = setAgent;
-  return <AgentPanel key={agent} agentId={agent} />;
+  controls.mountHostB = () => {
+    if (controls.hostBMounted) return;
+    controls.hostBMounted = true;
+    controls.cleanupHostB = contribute(createClient('s2'));
+    setHostB(true);
+  };
+  return <>
+    <AgentPanel key={agent} agentId={agent} />
+    {hostB && <HostBPanel />}
+  </>;
 }
 window.cleanupAnnotations = contribute(client);
 createRoot(document.getElementById('root')).render(<App />);

@@ -1,10 +1,10 @@
-import React, { forwardRef, useState, useSyncExternalStore } from 'react';
+import React, { createContext, forwardRef, useContext, useState, useSyncExternalStore } from 'react';
 import { createPortal } from 'react-dom';
 
 // ---- fixture state: models the official composer attachment contract ----
 export const controls = window.fixture = {
   calls: [], running: false,
-  composers: new Map(), // agentId -> { attachments: raw composer attachments }
+  composers: new Map(), // `${hostId}:${agentId}` -> { attachments (published), pending, publishTimer }
   listeners: new Set(),
   revision: 0,
 };
@@ -15,46 +15,69 @@ const useFixtureRevision = () => useSyncExternalStore(
   listener => { controls.listeners.add(listener); return () => controls.listeners.delete(listener); },
   () => controls.revision,
 );
-function composerState(agentId) {
-  let state = controls.composers.get(agentId);
-  if (!state) { state = { attachments: [] }; controls.composers.set(agentId, state); }
+function composerState(agentId, hostId = 's1') {
+  const key = `${hostId}:${agentId}`;
+  let state = controls.composers.get(key);
+  if (!state) { state = { attachments: [], pending: [], publishTimer: undefined }; controls.composers.set(key, state); }
   return state;
 }
+controls.composerState = composerState;
 const PLUGIN_ID = 'chat-annotations';
-export function composerFor(agentId) {
-  const state = composerState(agentId);
+const isPlugin = a => a.kind === 'plugin_resource' && a.pluginId === PLUGIN_ID;
+// The host applies attachment commands to its pending React state at once, but
+// publishes the new rendered snapshot asynchronously (setTimeout) — the real
+// Paseo rhythm: a just-pushed attachment is invisible to the current frame.
+function schedulePublish(state) {
+  if (state.publishTimer !== undefined) return;
+  state.publishTimer = setTimeout(() => {
+    state.publishTimer = undefined;
+    state.attachments = state.pending;
+    emit();
+  }, 0);
+}
+export function composerFor(agentId, hostId = 's1') {
+  const state = composerState(agentId, hostId);
+  // Frozen immutable snapshot of the current rendered frame — NOT a live getter
+  // into the newest state, so stale-frame races surface exactly like production.
+  const attachments = state.attachments.filter(isPlugin).map(a => ({ sourceId: a.sourceId, item: a.item }));
   return {
     context: 'agent',
     prompt: '',
-    get attachments() {
-      return state.attachments
-        .filter(a => a.kind === 'plugin_resource' && a.pluginId === PLUGIN_ID)
-        .map(a => ({ sourceId: a.sourceId, item: a.item }));
-    },
+    attachments,
     addAttachment({ sourceId, item }) {
       // Official semantics: an existing (pluginId, sourceId, item.id) is kept, not replaced.
-      if (state.attachments.some(a => a.kind === 'plugin_resource' && a.pluginId === PLUGIN_ID && a.sourceId === sourceId && a.item.id === item.id)) return;
-      state.attachments = [...state.attachments, { kind: 'plugin_resource', pluginId: PLUGIN_ID, sourceId, sourceTitle: '聊天批注', sourceIcon: 'MessageSquareText', item }];
-      emit();
+      if (state.pending.some(a => isPlugin(a) && a.sourceId === sourceId && a.item.id === item.id)) return;
+      state.pending = [...state.pending, { kind: 'plugin_resource', pluginId: PLUGIN_ID, sourceId, sourceTitle: '聊天批注', sourceIcon: 'MessageSquareText', item }];
+      schedulePublish(state);
     },
     removeAttachment({ sourceId, itemId }) {
-      state.attachments = state.attachments.filter(a => !(a.kind === 'plugin_resource' && a.pluginId === PLUGIN_ID && a.sourceId === sourceId && a.item.id === itemId));
-      emit();
+      state.pending = state.pending.filter(a => !(isPlugin(a) && a.sourceId === sourceId && a.item.id === itemId));
+      schedulePublish(state);
     },
   };
 }
-controls.attachmentCount = agentId => composerState(agentId).attachments.filter(a => a.kind === 'plugin_resource').length;
-controls.attachmentItems = agentId => composerState(agentId).attachments.filter(a => a.kind === 'plugin_resource').map(a => a.item);
+controls.attachmentCount = (agentId, hostId = 's1') => composerState(agentId, hostId).attachments.filter(isPlugin).length;
+controls.attachmentItems = (agentId, hostId = 's1') => composerState(agentId, hostId).attachments.filter(isPlugin).map(a => a.item);
 // Simulates the user removing the attachment pill from the composer.
-controls.removePluginAttachment = agentId => {
-  const state = composerState(agentId);
-  const item = state.attachments.find(a => a.kind === 'plugin_resource');
-  if (item) { state.attachments = state.attachments.filter(a => a !== item); emit(); }
+controls.removePluginAttachment = (agentId, hostId = 's1') => {
+  const state = composerState(agentId, hostId);
+  const item = state.attachments.find(isPlugin);
+  if (item) {
+    state.pending = state.pending.filter(a => a !== item);
+    schedulePublish(state);
+  }
 };
 
 // ---- SDK doubles (aliased over @getpaseo/plugin, /client, /client/ui, react-native) ----
 export const Platform = { OS: 'web', Version: 'test' };
-export const useComposers = selector => { useFixtureRevision(); return [composerFor(selector.agentId ?? 'a1')]; };
+// Each host instance renders its pills inside its own provider, so the shared
+// useComposers double resolves against the calling instance's host.
+export const HostContext = createContext('s1');
+export const useComposers = selector => {
+  useFixtureRevision();
+  const hostId = useContext(HostContext);
+  return [composerFor(selector.agentId ?? 'a1', hostId)];
+};
 export const useAgent = (id, selector) => selector({ workspaceId: 'w1' });
 const flat = style => Array.isArray(style) ? Object.assign({}, ...style.map(flat)) : typeof style === 'function' ? flat(style({ pressed: false })) : typeof style === 'object' ? style : {};
 export const View = forwardRef(function View({ children, style, ...rest }, ref) {
@@ -80,25 +103,34 @@ export const TextInput = ({ accessibilityLabel, defaultValue, value, onChangeTex
 export const defineRpc = contract => contract;
 export const PluginAttachmentSearchPayloadSchema = { safeParse: value => ({ success: true, data: value }) };
 
-// ---- host double: registrations + pill rendering ----
-const pillItems = [];
-const attachmentSources = [];
+// ---- host doubles: per-host registrations + pill rendering ----
+const registrations = new Map(); // hostId -> { pillItems, attachmentSources }
+function registrationFor(hostId) {
+  let reg = registrations.get(hostId);
+  if (!reg) { reg = { pillItems: [], attachmentSources: [] }; registrations.set(hostId, reg); }
+  return reg;
+}
 export const theme = { colors: Object.fromEntries(['foreground', 'foregroundMuted', 'border', 'accent', 'accentForeground', 'surface0', 'surface1', 'surface2'].map(key => [key, '#444'])) };
 export const layout = { compact: false, platform: 'web' };
-export const client = {
-  rpc: async contract => { if (contract.name === 'chat-annotations.search') return { items: [] }; throw new Error('unexpected rpc ' + contract.name); },
-  addAttachmentSource(source) { attachmentSources.push(source); return () => { const i = attachmentSources.indexOf(source); if (i >= 0) attachmentSources.splice(i, 1); }; },
-  addComposerPillItem(item) { pillItems.push(item); emit(); return () => { const i = pillItems.indexOf(item); if (i >= 0) pillItems.splice(i, 1); emit(); }; },
-  composers(selector) { return [composerFor(selector.agentId ?? 'a1')]; },
-};
-controls.attachmentSources = attachmentSources;
-export function PillHost({ agentId }) {
+export function createClient(hostId = 's1') {
+  const reg = registrationFor(hostId);
+  return {
+    rpc: async contract => { if (contract.name === 'chat-annotations.search') return { items: [] }; throw new Error('unexpected rpc ' + contract.name); },
+    addAttachmentSource(source) { reg.attachmentSources.push(source); return () => { const i = reg.attachmentSources.indexOf(source); if (i >= 0) reg.attachmentSources.splice(i, 1); }; },
+    addComposerPillItem(item) { reg.pillItems.push(item); emit(); return () => { const i = reg.pillItems.indexOf(item); if (i >= 0) reg.pillItems.splice(i, 1); emit(); }; },
+    composers(selector) { return [composerFor(selector.agentId ?? 'a1', hostId)]; },
+  };
+}
+export const client = createClient('s1');
+controls.attachmentSources = registrationFor('s1').attachmentSources;
+export function PillHost({ agentId, hostId = 's1' }) {
   useFixtureRevision();
   const [popover, setPopover] = useState(null);
-  const props = { host: { id: 's1', label: 'Test host' }, workspaceId: 'w1', agentId, theme, layout, openScreen() {}, openPopover: Content => setPopover(() => Content) };
+  const reg = registrationFor(hostId);
+  const props = { host: { id: hostId, label: `Test host ${hostId}` }, workspaceId: 'w1', agentId, theme, layout, openScreen() {}, openPopover: Content => setPopover(() => Content) };
   const PopoverContent = popover;
-  return <>
-    {pillItems.map(item => <item.Component key={item.id} {...props} />)}
+  return <HostContext.Provider value={hostId}>
+    {reg.pillItems.map(item => <item.Component key={item.id} {...props} />)}
     {PopoverContent && createPortal(<div data-ca-popover="true"><PopoverContent {...props} close={() => setPopover(null)} /></div>, document.body)}
-  </>;
+  </HostContext.Provider>;
 }

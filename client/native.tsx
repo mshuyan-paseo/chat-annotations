@@ -4,8 +4,7 @@ import { useAgent, type PluginClientContext, type PluginScreenProps, type Plugin
 import { Icon, Markdown, ScrollView, TextInput } from '@getpaseo/plugin/client/ui';
 import { z } from 'zod';
 import { scopeKey, type Anchor, type Scope } from '../shared/model.ts';
-import { getRuntime } from './runtime.ts';
-import { openEditor } from './editor-state.ts';
+import type { PluginRuntime } from './runtime.ts';
 import { attachSelectionMenu, type SelectionMenuHandle } from './native-selection-menu.ts';
 
 const messageSchema = z.object({ messageId: z.string(), text: z.string() });
@@ -17,82 +16,86 @@ function messageAnchor(data: MessageData): Anchor {
 }
 
 /**
- * Completed assistant messages render through the plugin so they can carry
- * annotation chips and a message-level annotation entry. While a message is
- * streaming the transform is skipped entirely, leaving the host renderer in
- * charge and the plugin out of the streaming hot path.
+ * Native-only surfaces bound to one runtime instance: completed-message
+ * renderer, manual entry, command center. The closure keeps parallel host
+ * instances fully isolated.
  */
-function Message(props: PluginTimelineItemProps<MessageData>) {
-  const runtime = getRuntime();
-  const workspaceId = useAgent(props.agentId, agent => agent.workspaceId);
-  const scope: Scope = { serverId: props.host.id, agentId: props.agentId, workspaceId: workspaceId ?? '' };
-  const session = runtime.registry.get(scope);
-  useSyncExternalStore(session.subscribe, () => session.revision);
-  const viewRef = useRef<any>(null);
-  const menuRef = useRef<SelectionMenuHandle | undefined>(undefined);
-  const selectRef = useRef<(selection: { start: number; end: number; quote: string }) => void>(() => {});
-  selectRef.current = selection => openEditor(scope, {
-    messageId: props.item.data.messageId, rowId: '',
-    start: selection.start, end: selection.end, quote: selection.quote, prefix: '', suffix: '',
-  });
-  useEffect(() => { if (workspaceId) void session.load().catch(() => { /* surfaced through session.error */ }); }, [session, workspaceId]);
-  // Render-driven (no polling): attach on first usable render, re-sync on later
-  // renders; the private-surface module degrades silently when unavailable.
-  useEffect(() => {
-    if (!workspaceId) return;
-    const onSelect = (selection: { start: number; end: number; quote: string }) => selectRef.current(selection);
-    if (!menuRef.current) menuRef.current = attachSelectionMenu(viewRef.current, onSelect);
-    else menuRef.current.resync(onSelect);
-  });
-  useEffect(() => () => { menuRef.current?.cleanup(); menuRef.current = undefined; }, []);
-  if (!workspaceId) return <Markdown>{props.item.data.text}</Markdown>;
-  const notes = session.store.drafts(scope).filter(note => note.anchor.messageId === props.item.data.messageId);
-  const annotate = () => openEditor(scope, messageAnchor(props.item.data));
-  return <View ref={viewRef} collapsable={false} style={{ gap: 6 }}>
-    <Markdown>{props.item.data.text}</Markdown>
-    <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8, alignItems: 'center' }}>
-      {notes.map(note => <Pressable key={note.id} accessibilityRole="button" accessibilityLabel={`打开批注：${note.question}`} onPress={() => openEditor(scope, note.anchor, note)} style={{ padding: 5, borderRadius: 7, backgroundColor: props.theme.colors.surface1 }}>
-        <Icon name="MessageSquareText" size={16} color={props.theme.colors.accent} />
-      </Pressable>)}
-      <Pressable accessibilityRole="button" accessibilityLabel="批注这条消息" onPress={annotate} style={({ pressed }) => ({ flexDirection: 'row', alignItems: 'center', gap: 4, paddingVertical: 3, paddingHorizontal: 8, borderRadius: 7, backgroundColor: pressed ? props.theme.colors.surface2 : props.theme.colors.surface1 })}>
-        <Icon name="MessageSquarePlus" size={14} color={props.theme.colors.foregroundMuted} />
-        <Text style={{ color: props.theme.colors.foregroundMuted, fontSize: 12 }}>批注</Text>
-      </Pressable>
-    </View>
-  </View>;
-}
+export function registerNativeSurfaces(client: PluginClientContext, runtime: PluginRuntime): () => void {
+  const { editor } = runtime;
 
-function ManualScreen({ theme }: PluginScreenProps) {
-  const runtime = getRuntime();
-  const [quote, setQuote] = React.useState('');
-  const [picked, setPicked] = React.useState<Scope | undefined>();
-  const scopes = runtime.registry.knownScopes();
-  return <View style={{ padding: 20, gap: 14 }}>
-    <Text style={{ color: theme.colors.foreground }}>手动添加批注</Text>
-    <Text style={{ color: theme.colors.foregroundMuted, fontSize: 13 }}>粘贴或输入要批注的内容，选择会话后填写问题。</Text>
-    <TextInput accessibilityLabel="手动批注引用内容" multiline value={quote} onChangeText={setQuote} placeholder="粘贴或输入要批注的内容" placeholderTextColor={theme.colors.foregroundMuted}
-      style={{ minHeight: 84, maxHeight: 180, color: theme.colors.foreground, borderWidth: 1, borderColor: theme.colors.border, borderRadius: 10, padding: 10, textAlignVertical: 'top' }} />
-    <ScrollView style={{ maxHeight: 220 }}>
-      <View style={{ gap: 8 }}>
-        {scopes.map(scope => <Pressable key={scopeKey(scope)} accessibilityRole="button" accessibilityLabel={`选择会话 ${scope.agentId.slice(0, 8)}`} onPress={() => setPicked(scope)} style={{ padding: 10, borderRadius: 9, borderWidth: 1, borderColor: picked && scopeKey(picked) === scopeKey(scope) ? theme.colors.accent : theme.colors.border, backgroundColor: theme.colors.surface1 }}>
-          <Text style={{ color: theme.colors.foreground, fontSize: 13 }}>会话 {scope.agentId.slice(0, 8)}</Text>
+  /**
+   * Completed assistant messages render through the plugin so they can carry
+   * annotation chips and a message-level annotation entry. While a message is
+   * streaming the transform is skipped entirely, leaving the host renderer in
+   * charge and the plugin out of the streaming hot path.
+   */
+  function Message(props: PluginTimelineItemProps<MessageData>) {
+    const workspaceId = useAgent(props.agentId, agent => agent.workspaceId);
+    const scope: Scope = { serverId: props.host.id, agentId: props.agentId, workspaceId: workspaceId ?? '' };
+    const session = runtime.registry.get(scope);
+    useSyncExternalStore(session.subscribe, () => session.revision);
+    const viewRef = useRef<any>(null);
+    const menuRef = useRef<SelectionMenuHandle | undefined>(undefined);
+    const selectRef = useRef<(selection: { start: number; end: number; quote: string }) => void>(() => {});
+    selectRef.current = selection => editor.openEditor(scope, {
+      messageId: props.item.data.messageId, rowId: '',
+      start: selection.start, end: selection.end, quote: selection.quote, prefix: '', suffix: '',
+    });
+    useEffect(() => { if (workspaceId) void session.load().catch(() => { /* surfaced through session.error */ }); }, [session, workspaceId]);
+    // Render-driven (no polling): attach on first usable render, re-sync on later
+    // renders; the private-surface module degrades silently when unavailable.
+    useEffect(() => {
+      if (!workspaceId) return;
+      const onSelect = (selection: { start: number; end: number; quote: string }) => selectRef.current(selection);
+      if (!menuRef.current) menuRef.current = attachSelectionMenu(viewRef.current, onSelect);
+      else menuRef.current.resync(onSelect);
+    });
+    useEffect(() => () => { menuRef.current?.cleanup(); menuRef.current = undefined; }, []);
+    if (!workspaceId) return <Markdown>{props.item.data.text}</Markdown>;
+    const notes = session.store.drafts(scope).filter(note => note.anchor.messageId === props.item.data.messageId);
+    const annotate = () => editor.openEditor(scope, messageAnchor(props.item.data));
+    return <View ref={viewRef} collapsable={false} style={{ gap: 6 }}>
+      <Markdown>{props.item.data.text}</Markdown>
+      <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8, alignItems: 'center' }}>
+        {notes.map(note => <Pressable key={note.id} accessibilityRole="button" accessibilityLabel={`打开批注：${note.question}`} onPress={() => editor.openEditor(scope, note.anchor, note)} style={{ padding: 5, borderRadius: 7, backgroundColor: props.theme.colors.surface1 }}>
+          <Icon name="MessageSquareText" size={16} color={props.theme.colors.accent} />
         </Pressable>)}
-        {!scopes.length && <Text style={{ color: theme.colors.foregroundMuted, fontSize: 13 }}>暂无已打开的会话。请先打开一个会话，或从消息下方的“批注”入口创建。</Text>}
+        <Pressable accessibilityRole="button" accessibilityLabel="批注这条消息" onPress={annotate} style={({ pressed }) => ({ flexDirection: 'row', alignItems: 'center', gap: 4, paddingVertical: 3, paddingHorizontal: 8, borderRadius: 7, backgroundColor: pressed ? props.theme.colors.surface2 : props.theme.colors.surface1 })}>
+          <Icon name="MessageSquarePlus" size={14} color={props.theme.colors.foregroundMuted} />
+          <Text style={{ color: props.theme.colors.foregroundMuted, fontSize: 12 }}>批注</Text>
+        </Pressable>
       </View>
-    </ScrollView>
-    <Pressable accessibilityRole="button" accessibilityLabel="添加手动批注" disabled={!quote.trim() || !picked} onPress={() => {
-      if (!picked || !quote.trim()) return;
-      const text = quote.trim();
-      setQuote('');
-      openEditor(picked, { messageId: `manual-${Date.now()}`, rowId: '', start: 0, end: text.length, quote: text, prefix: '', suffix: '' });
-    }} style={{ alignSelf: 'flex-end', paddingVertical: 8, paddingHorizontal: 12, borderRadius: 8, backgroundColor: theme.colors.accent, opacity: quote.trim() && picked ? 1 : 0.5 }}>
-      <Text style={{ color: theme.colors.accentForeground }}>添加批注</Text>
-    </Pressable>
-  </View>;
-}
+    </View>;
+  }
 
-/** Native-only surfaces: completed-message renderer, manual entry, command center. */
-export function registerNativeSurfaces(client: PluginClientContext): () => void {
+  function ManualScreen({ theme }: PluginScreenProps) {
+    const [quote, setQuote] = React.useState('');
+    const [picked, setPicked] = React.useState<Scope | undefined>();
+    const scopes = runtime.registry.knownScopes();
+    return <View style={{ padding: 20, gap: 14 }}>
+      <Text style={{ color: theme.colors.foreground }}>手动添加批注</Text>
+      <Text style={{ color: theme.colors.foregroundMuted, fontSize: 13 }}>粘贴或输入要批注的内容，选择会话后填写问题。</Text>
+      <TextInput accessibilityLabel="手动批注引用内容" multiline value={quote} onChangeText={setQuote} placeholder="粘贴或输入要批注的内容" placeholderTextColor={theme.colors.foregroundMuted}
+        style={{ minHeight: 84, maxHeight: 180, color: theme.colors.foreground, borderWidth: 1, borderColor: theme.colors.border, borderRadius: 10, padding: 10, textAlignVertical: 'top' }} />
+      <ScrollView style={{ maxHeight: 220 }}>
+        <View style={{ gap: 8 }}>
+          {scopes.map(scope => <Pressable key={scopeKey(scope)} accessibilityRole="button" accessibilityLabel={`选择会话 ${scope.agentId.slice(0, 8)}`} onPress={() => setPicked(scope)} style={{ padding: 10, borderRadius: 9, borderWidth: 1, borderColor: picked && scopeKey(picked) === scopeKey(scope) ? theme.colors.accent : theme.colors.border, backgroundColor: theme.colors.surface1 }}>
+            <Text style={{ color: theme.colors.foreground, fontSize: 13 }}>会话 {scope.agentId.slice(0, 8)}</Text>
+          </Pressable>)}
+          {!scopes.length && <Text style={{ color: theme.colors.foregroundMuted, fontSize: 13 }}>暂无已打开的会话。请先打开一个会话，或从消息下方的“批注”入口创建。</Text>}
+        </View>
+      </ScrollView>
+      <Pressable accessibilityRole="button" accessibilityLabel="添加手动批注" disabled={!quote.trim() || !picked} onPress={() => {
+        if (!picked || !quote.trim()) return;
+        const text = quote.trim();
+        setQuote('');
+        editor.openEditor(picked, { messageId: `manual-${Date.now()}`, rowId: '', start: 0, end: text.length, quote: text, prefix: '', suffix: '' });
+      }} style={{ alignSelf: 'flex-end', paddingVertical: 8, paddingHorizontal: 12, borderRadius: 8, backgroundColor: theme.colors.accent, opacity: quote.trim() && picked ? 1 : 0.5 }}>
+        <Text style={{ color: theme.colors.accentForeground }}>添加批注</Text>
+      </Pressable>
+    </View>;
+  }
+
   const removers: (() => void)[] = [];
   removers.push(client.addScreen({ id: 'manual-annotation', title: '手动添加批注', Component: ManualScreen }));
   removers.push(client.addCommandCenterItem({ id: 'manual-annotation', title: '手动添加批注', icon: 'MessageSquarePlus', context: 'global', onSelect: ({ openScreen }) => openScreen({ screenId: 'manual-annotation' }) }));

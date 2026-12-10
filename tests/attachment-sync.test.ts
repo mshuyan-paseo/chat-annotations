@@ -80,6 +80,8 @@ test('external attachment removal decides to clear the plugin drafts', () => {
   const { store } = setup(); const { port } = fakeComposer(); const sync = new AttachmentSync();
   store.add(scope, anchor, '问题');
   sync.push(port, store, scope);
+  // The host snapshot shows the aggregate: the observation is confirmed.
+  assert.equal(sync.reconcile(port, store, scope), 'noop');
   port.removeAttachment({ sourceId: ANNOTATION_SOURCE_ID, itemId: port.attachments[0].item.id });
   assert.equal(sync.reconcile(port, store, scope), 'cleared-drafts');
   // The caller applies the decision through its session (web emit / native RPC).
@@ -92,6 +94,8 @@ test('post-send cleanup by Paseo decides to clear the plugin drafts', () => {
   const { store } = setup(); const { port } = fakeComposer(); const sync = new AttachmentSync();
   store.add(scope, anchor, '第一问'); store.add(scope, anchor, '第二问');
   sync.push(port, store, scope);
+  // The host snapshot shows the aggregate: the observation is confirmed.
+  assert.equal(sync.reconcile(port, store, scope), 'noop');
   port.clearAll(); // Paseo clears composer attachments after a successful send
   assert.equal(sync.reconcile(port, store, scope), 'cleared-drafts');
   store.clear(scope);
@@ -142,6 +146,78 @@ test('reconcile and push are idempotent and scope-isolated', () => {
   assert.equal(sync.reconcile(a.port, store, scope), 'cleared-drafts');
   assert.equal(store.drafts(other).length, 1, 'other scope keeps its drafts');
   assert.equal(b.port.count(), 1);
+});
+
+/** Host double with asynchronous snapshot publication: add/remove mutate the
+ * pending host state at once, but `attachments` keeps the frozen snapshot of
+ * the last rendered frame until flush() — the real Paseo React rhythm that
+ * hides a just-pushed attachment from the current frame. */
+function asyncComposer() {
+  type Entry = { sourceId: string; item: PluginAttachmentItem };
+  let pending: Entry[] = [];
+  let snapshot: Entry[] = [];
+  const port: ComposerAttachmentPort & { flush(): void; count(): number } = {
+    get attachments() { return snapshot; },
+    addAttachment({ sourceId, item }) {
+      if (!pending.some(a => a.sourceId === sourceId && a.item.id === item.id)) pending = [...pending, { sourceId, item }];
+    },
+    removeAttachment({ sourceId, itemId }) {
+      pending = pending.filter(a => !(a.sourceId === sourceId && a.item.id === itemId));
+    },
+    flush() { snapshot = pending; },
+    count() { return snapshot.length; },
+  };
+  return port;
+}
+
+test('async snapshots: a stale empty composer right after push never clears fresh drafts', () => {
+  const { store } = setup(); const port = asyncComposer(); const sync = new AttachmentSync();
+  store.add(scope, anchor, '刚保存的问题');
+  sync.push(port, store, scope);
+  // The host has not rendered the push yet: the snapshot stays empty.
+  assert.equal(port.count(), 0);
+  assert.equal(sync.reconcile(port, store, scope), 'pushed');
+  assert.equal(store.drafts(scope).length, 1, 'drafts survive the stale empty frame');
+  // The host renders the pushed attachment; only now is the observation real.
+  port.flush();
+  assert.equal(port.count(), 1);
+  assert.equal(sync.reconcile(port, store, scope), 'noop');
+  // A removal after a real observation clears the drafts.
+  port.removeAttachment({ sourceId: ANNOTATION_SOURCE_ID, itemId: port.attachments[0].item.id });
+  port.flush();
+  assert.equal(sync.reconcile(port, store, scope), 'cleared-drafts');
+  store.clear(scope);
+  assert.deepEqual(store.drafts(scope), []);
+});
+
+test('async snapshots: an intermediate stale frame after an edit keeps the observation', () => {
+  const { store } = setup(); const port = asyncComposer(); const sync = new AttachmentSync();
+  const note = store.add(scope, anchor, '第一问');
+  sync.push(port, store, scope);
+  port.flush();
+  assert.equal(sync.reconcile(port, store, scope), 'noop'); // observed
+  store.update(scope, note.id, note.revision, '第二版问题');
+  // The snapshot still shows the old revision: refresh, never clear.
+  assert.equal(sync.reconcile(port, store, scope), 'pushed');
+  port.flush();
+  assert.equal(sync.reconcile(port, store, scope), 'noop');
+  assert.ok(port.attachments[0].item.text.includes('第二版问题'));
+  // Removing the attachment after the edit still clears the drafts.
+  port.removeAttachment({ sourceId: ANNOTATION_SOURCE_ID, itemId: port.attachments[0].item.id });
+  port.flush();
+  assert.equal(sync.reconcile(port, store, scope), 'cleared-drafts');
+});
+
+test('async snapshots: reload restore never clears before the first observation', () => {
+  const { store } = setup(); const port = asyncComposer(); const sync = new AttachmentSync();
+  store.add(scope, anchor, '重加载后的问题');
+  // Fresh composer after an app reload: several stale empty frames in a row.
+  assert.equal(sync.reconcile(port, store, scope), 'pushed');
+  assert.equal(sync.reconcile(port, store, scope), 'pushed');
+  assert.equal(store.drafts(scope).length, 1);
+  port.flush();
+  assert.equal(sync.reconcile(port, store, scope), 'noop');
+  assert.equal(port.count(), 1);
 });
 
 test('expectedItem is null without drafts and carries a valid URL', () => {

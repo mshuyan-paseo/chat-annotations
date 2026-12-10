@@ -1,9 +1,9 @@
 /// <reference lib="dom" />
 import { Platform } from 'react-native';
 import { copyText } from '@getpaseo/plugin/client/ui';
-import { scopeKey, type Anchor, type Annotation, type Scope } from '../shared/model.ts';
+import type { Anchor, Annotation, Scope } from '../shared/model.ts';
 import type { Persistence } from '../shared/store.ts';
-import { getRuntime } from './runtime.ts';
+import type { PluginRuntime } from './runtime.ts';
 
 /**
  * Web-only selection surface. All DOM access lives in this platform-guarded
@@ -12,14 +12,24 @@ import { getRuntime } from './runtime.ts';
  * composer attachment maintained by the shared sync.
  */
 const STORAGE = 'paseo.chat-annotations.v2';
+/** Same-window storage notification: native `storage` events only cross windows. */
+const STORAGE_EVENT = 'paseo:chat-annotations-storage';
 const OWN = '[data-ca-owned]';
 /** Mirrors Paseo 0.20.3's own rendered-text extraction: hidden KaTeX MathML and
  * aria-hidden presentation never enter quotes; single-line KaTeX spans are
  * tolerated by clamping selection endpoints to the nearest visible text. */
 const EXCLUDED = `button,[role="button"],script,style,[aria-hidden="true"],.katex-mathml,annotation,annotation-xml,[data-paseo-markdown-ignore="true"],${OWN}`;
 
-export function createWebPersistence(): Persistence {
-  return { read: () => localStorage.getItem(STORAGE), write: value => localStorage.setItem(STORAGE, value) };
+export function createWebPersistence(instanceId: string): Persistence {
+  return {
+    read: () => localStorage.getItem(STORAGE),
+    write: value => {
+      localStorage.setItem(STORAGE, value);
+      // Tell the other host instances in this same window (native `storage`
+      // events never fire here); each ignores its own echo by owner id.
+      window.dispatchEvent(new CustomEvent(STORAGE_EVENT, { detail: { owner: instanceId } }));
+    },
+  };
 }
 
 /**
@@ -28,11 +38,15 @@ export function createWebPersistence(): Persistence {
  * host/workspace/agent without reading any host internals. The scope itself
  * comes from public pill props, never from the DOM.
  */
-export function tagComposerPane(node: unknown, scope: Scope): void {
+export function tagComposerPane(node: unknown, scope: Scope, ownerId: string): void {
   if (Platform.OS !== 'web' || typeof document === 'undefined' || !(node instanceof Element)) return;
   for (let el: Element | null = node; el; el = el.parentElement) {
     const chats = el.querySelectorAll('[data-testid="agent-chat-scroll"]');
-    if (chats.length === 1) { (el as HTMLElement).dataset.caScope = JSON.stringify(scope); return; }
+    if (chats.length === 1) {
+      (el as HTMLElement).dataset.caScope = JSON.stringify(scope);
+      (el as HTMLElement).dataset.caOwner = ownerId;
+      return;
+    }
     if (chats.length > 1) return;
   }
 }
@@ -86,44 +100,36 @@ function anchoredRange(root: Element, a: Anchor): Range | undefined {
   for (let i = text.indexOf(a.quote); i >= 0; i = text.indexOf(a.quote, i + 1)) if (matches(i)) found.push(i);
   if (found.length === 1) return rangeAt(root, found[0], found[0] + a.quote.length);
 }
-function scopeOfMessage(message: Element): Scope | undefined {
-  const tagged = message.closest<HTMLElement>('[data-ca-scope]');
+/** Scope plus owning instance id read from the pane tag; untagged panes have no owner. */
+function taggedScope(el: Element): { scope: Scope; owner: string } | undefined {
+  const tagged = el.closest<HTMLElement>('[data-ca-scope]');
   if (!tagged?.dataset.caScope) return undefined;
   try {
     const scope = JSON.parse(tagged.dataset.caScope) as Scope;
-    if (scope?.serverId && scope?.agentId && scope?.workspaceId) return scope;
+    if (scope?.serverId && scope?.agentId && scope?.workspaceId) return { scope, owner: tagged.dataset.caOwner ?? '' };
   } catch { /* malformed tag; treat as unattributed */ }
   return undefined;
 }
-function taggedScopes(): Scope[] {
-  const result: Scope[] = [], seen = new Set<string>();
-  for (const el of Array.from(document.querySelectorAll<HTMLElement>('[data-ca-scope]'))) {
-    const scope = scopeOfMessage(el);
-    if (scope && !seen.has(scopeKey(scope))) { seen.add(scopeKey(scope)); result.push(scope); }
-  }
-  return result;
-}
 
-type SelectionAnchor = { anchor: Anchor; scope: Scope; rect: DOMRect };
+type SelectionAnchor = { anchor: Anchor; scope: Scope; owner: string; rect: DOMRect };
 function selection(): SelectionAnchor | undefined {
   const selected = getSelection(); if (!selected || selected.isCollapsed || selected.rangeCount !== 1) return;
   const r = selected.getRangeAt(0), startEl = r.startContainer.parentElement, endEl = r.endContainer.parentElement;
   if (!startEl || !endEl || startEl.closest(OWN)) return;
   const message = startEl.closest<HTMLElement>('[data-message-id]');
   if (!message || message !== endEl.closest('[data-message-id]')) return;
-  const scope = scopeOfMessage(message); if (!scope) return;
+  const tagged = taggedScope(message); if (!tagged) return;
   const start = pointOffset(message, r.startContainer, r.startOffset), end = pointOffset(message, r.endContainer, r.endOffset);
   if (start === undefined || end === undefined || end <= start) return;
   const all = textOf(message), quote = all.slice(start, end); if (!quote.trim()) return;
-  return { scope, rect: r.getBoundingClientRect(), anchor: { messageId: message.dataset.messageId!,
+  return { scope: tagged.scope, owner: tagged.owner, rect: r.getBoundingClientRect(), anchor: { messageId: message.dataset.messageId!,
     rowId: message.closest<HTMLElement>('[data-history-row-id]')?.dataset.historyRowId ?? '', start, end, quote,
     prefix: all.slice(Math.max(0, start - 32), start), suffix: all.slice(end, end + 32) } };
 }
 
 /** Desktop/browser selection annotations; native clients receive a no-op. */
-export function startWebAnnotations(): () => void {
+export function startWebAnnotations(runtime: PluginRuntime): () => void {
   if (Platform.OS !== 'web' || typeof window === 'undefined' || typeof document === 'undefined') return () => {};
-  const runtime = getRuntime();
   let disposed = false;
 
   const layer = document.createElement('div'); layer.dataset.caOwned = ''; layer.className = 'ca-layer';
@@ -202,7 +208,10 @@ export function startWebAnnotations(): () => void {
   }
   function contextMenu(e: MouseEvent): void {
     if ((e.target as Element)?.closest(OWN)) return;
-    const current = selection(); if (!current) return;
+    const current = selection();
+    // Only own selections: another host's pane (or an untagged one) must reach
+    // its own instance / the host menu untouched — never intercept globally.
+    if (!current || current.owner !== runtime.instanceId) return;
     e.preventDefault(); e.stopImmediatePropagation(); closePopup();
     const menu = popup = owned('div', 'ca-popup ca-menu'); menu.setAttribute('role', 'menu');
     const item = button('批注', () => editor(current.scope, current.anchor, current.rect)); item.setAttribute('role', 'menuitem');
@@ -220,9 +229,12 @@ export function startWebAnnotations(): () => void {
   }
   function renderMarks(): void {
     const plans: { note: Annotation; rects: ReturnType<typeof visibleRects> }[] = [];
-    for (const scope of taggedScopes()) {
-      const pane = Array.from(document.querySelectorAll<HTMLElement>('[data-ca-scope]')).find(el => scopeOfMessage(el) && scopeKey(scopeOfMessage(el)!) === scopeKey(scope));
-      if (!pane) continue;
+    // Only panes owned by this instance: never draw into (or clear) another
+    // host's selection surface.
+    for (const pane of Array.from(document.querySelectorAll<HTMLElement>('[data-ca-scope]'))) {
+      if (pane.dataset.caOwner !== runtime.instanceId) continue;
+      const tagged = taggedScope(pane); if (!tagged) continue;
+      const scope = tagged.scope;
       for (const note of runtime.registry.get(scope).store.drafts(scope)) {
         const candidates = Array.from(pane.querySelectorAll<HTMLElement>('[data-message-id]')).filter(el => el.dataset.messageId === note.anchor.messageId &&
           (!note.anchor.rowId || el.closest<HTMLElement>('[data-history-row-id]')?.dataset.historyRowId === note.anchor.rowId));
@@ -251,21 +263,30 @@ export function startWebAnnotations(): () => void {
   function schedule(): void { if (!frame && !disposed) frame = requestAnimationFrame(() => { frame = 0; refresh(); }); }
   function outside(e: PointerEvent): void { if (popup && e.target instanceof Node && !popup.contains(e.target)) closePopup(); }
   function escape(e: KeyboardEvent): void { if (e.key === 'Escape' && popup) { e.stopPropagation(); closePopup(); } }
+  function externalStorageChange(): void {
+    runtime.registry.reloadWebStorage(); closePopup(); refresh();
+  }
   function storage(e: StorageEvent): void {
     if (e.key !== STORAGE) return;
-    runtime.registry.reloadWebStorage(); closePopup(); refresh();
+    externalStorageChange();
+  }
+  function sameWindowStorage(e: Event): void {
+    // Another instance in this same window wrote storage; ignore our own echo.
+    if ((e as CustomEvent<{ owner?: string }>).detail?.owner === runtime.instanceId) return;
+    externalStorageChange();
   }
   const observer = new MutationObserver(mutations => {
     if (mutations.every(m => m.target instanceof Element && m.target.closest(OWN))) return;
     schedule();
   });
-  observer.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['data-ca-scope'] });
+  observer.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['data-ca-scope', 'data-ca-owner'] });
   const unsubscribe = runtime.registry.subscribe(schedule);
   document.addEventListener('contextmenu', contextMenu, true);
   document.addEventListener('keydown', escape, true);
   document.addEventListener('pointerdown', outside, true);
   document.addEventListener('scroll', schedule, true);
   window.addEventListener('resize', schedule); window.addEventListener('storage', storage);
+  window.addEventListener(STORAGE_EVENT, sameWindowStorage);
   refresh();
   return () => {
     if (disposed) return; disposed = true;
@@ -276,7 +297,12 @@ export function startWebAnnotations(): () => void {
     document.removeEventListener('pointerdown', outside, true);
     document.removeEventListener('scroll', schedule, true);
     window.removeEventListener('resize', schedule); window.removeEventListener('storage', storage);
-    for (const el of Array.from(document.querySelectorAll<HTMLElement>('[data-ca-scope]'))) delete el.dataset.caScope;
+    window.removeEventListener(STORAGE_EVENT, sameWindowStorage);
+    // Only untag this instance's panes; other hosts keep their own tags.
+    for (const el of Array.from(document.querySelectorAll<HTMLElement>('[data-ca-scope]'))) {
+      if (el.dataset.caOwner !== runtime.instanceId) continue;
+      delete el.dataset.caScope; delete el.dataset.caOwner;
+    }
     layer.remove(); style.remove();
   };
 }

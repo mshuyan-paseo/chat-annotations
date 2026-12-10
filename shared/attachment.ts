@@ -73,46 +73,59 @@ export type ReconcileResult = 'noop' | 'cleared-drafts' | 'removed-stale' | 'pus
 
 /**
  * Keeps plugin drafts and the official composer attachment consistent in both
- * directions. `pushedScopes` remembers which scopes this app session already
- * pushed: only after a push may an absent attachment mean "the user removed it
- * or Paseo cleared it after sending"; before any push it means "restore drafts
- * into the fresh composer" (app reload / first mount).
+ * directions. `observedScopes` only records scopes whose aggregate attachment
+ * was actually seen in a host composer snapshot. The host renders attachment
+ * changes asynchronously, so a push alone is never an observation: right after
+ * a push the composer may still show a stale empty snapshot, and clearing
+ * drafts there would delete the annotation the user just saved. Only after a
+ * real observation may an absent attachment mean "the user removed it or Paseo
+ * cleared it after sending"; before that it means "stale or fresh composer —
+ * (re)push the drafts" (async race / app reload / first mount).
  *
  * The reconciler only decides: a `cleared-drafts` result must be applied by the
  * caller through its annotation session (web store emit / native host RPC),
  * because the native mirror store is read-only.
  */
 export class AttachmentSync {
-  private pushedScopes = new Set<string>();
+  private observedScopes = new Set<string>();
+  /** Idempotently push/update the aggregate; never marks an observation by itself. */
   push(port: ComposerAttachmentPort, store: AnnotationStore, scope: Scope): void {
     pushAggregate(port, store, scope);
-    const key = scopeKey(scope);
-    if (expectedItem(store, scope)) this.pushedScopes.add(key); else this.pushedScopes.delete(key);
+    if (!expectedItem(store, scope)) this.observedScopes.delete(scopeKey(scope));
   }
   reconcile(port: ComposerAttachmentPort, store: AnnotationStore, scope: Scope): ReconcileResult {
     const key = scopeKey(scope);
     const current = ownAttachments(port);
     const notes = store.drafts(scope);
-    if (notes.length && !current.length) {
-      if (this.pushedScopes.has(key)) {
-        this.pushedScopes.delete(key);
-        return 'cleared-drafts';
-      }
-      this.push(port, store, scope);
-      return 'pushed';
-    }
-    if (!notes.length && current.length) {
-      for (const attachment of current) port.removeAttachment({ sourceId: ANNOTATION_SOURCE_ID, itemId: attachment.item.id });
-      this.pushedScopes.delete(key);
-      return 'removed-stale';
-    }
     if (notes.length && current.length) {
       const expected = expectedItem(store, scope);
-      const fresh = expected && current.some(attachment => attachment.item.id === expected.id && attachment.item.text === expected.text);
-      if (!fresh) {
-        this.push(port, store, scope);
-        return 'pushed';
+      const fresh = !!expected && current.some(attachment => attachment.item.id === expected.id && attachment.item.text === expected.text);
+      if (fresh) {
+        // The host really holds the newest aggregate: confirm the observation.
+        this.observedScopes.add(key);
+        return 'noop';
       }
+      // Intermediate frame after an edit/add: sync the newest revision. Keep
+      // any prior observation; only a fresh snapshot marks the latest one.
+      pushAggregate(port, store, scope);
+      return 'pushed';
+    }
+    if (notes.length && !current.length) {
+      if (this.observedScopes.has(key)) {
+        // The host showed the attachment before and now it is gone: external
+        // removal (user ×) or post-send cleanup.
+        this.observedScopes.delete(key);
+        return 'cleared-drafts';
+      }
+      // Stale empty snapshot right after a push, or a fresh composer after an
+      // app reload: never clear drafts, (re)push instead.
+      pushAggregate(port, store, scope);
+      return 'pushed';
+    }
+    this.observedScopes.delete(key);
+    if (current.length) {
+      for (const attachment of current) port.removeAttachment({ sourceId: ANNOTATION_SOURCE_ID, itemId: attachment.item.id });
+      return 'removed-stale';
     }
     return 'noop';
   }
