@@ -63,8 +63,11 @@ export const TextInput = ({ accessibilityLabel, defaultValue, value, onChangeTex
     {...(value !== undefined ? { value } : { defaultValue })}
     onChange={event => onChangeText(event.target.value)} />
 );
-const toastErrors = window.__toastErrors = [];
-export const useToast = () => ({ show() {}, error(message) { toastErrors.push(message); } });
+const toastErrors = window.__toastErrors = [], toasts = window.__toasts = [];
+export const useToast = () => ({
+  show(message, options) { toasts.push({ message, variant: options?.variant }); },
+  error(message) { toastErrors.push(message); },
+});
 export const copyText = async () => {};
 export const ComposerPill = ({ label, title, onPress }) => <button aria-label={title ?? label} onClick={onPress}>{label}</button>;
 export const defineRpc = contract => contract;
@@ -105,6 +108,8 @@ let raw = null;
 const store = new AnnotationStore({ read: () => raw, write: value => { raw = value; } });
 const scope = { serverId: 's1', workspaceId: 'w1', agentId: 'a1' };
 window.nativeOps = [];
+// Diagnostics the client forwarded to the host: reasons only, never selected text.
+window.nativeDiagnostics = [];
 window.nativeAttachmentCount = () => composerState('a1').attachments.length;
 window.nativeAttachmentItems = () => composerState('a1').attachments.map(a => a.item);
 window.nativeRemoveAttachment = () => {
@@ -127,6 +132,7 @@ export const layout = { compact: true, platform: 'ios' };
 export const client = {
   async rpc(contract, request) {
     if (contract.name === 'chat-annotations.search') return { items: [] };
+    if (contract.name === 'mobile.annotations.diagnostic') { window.nativeDiagnostics.push(request); return { ok: true }; }
     window.nativeOps.push(request.op);
     if (request.op === 'add') store.add(scope, request.anchor, request.question);
     if (request.op === 'update') store.update(scope, request.id, request.revision, request.question);
@@ -235,6 +241,24 @@ try {
     assert.equal(await page.evaluate(() => window.nativeAttachmentCount()), 0);
     assert.ok(await page.getByRole('button', { name: '批注这条消息' }).isVisible());
     assert.deepEqual(warnings, []);
+    assert.deepEqual(await page.evaluate(() => window.nativeDiagnostics), []);
+  });
+  await check('a native selection that cannot be anchored shows a hint, opens no editor, persists nothing', async () => {
+    const opsBefore = await page.evaluate(() => window.nativeOps.length);
+    // Text length 3 but the offsets span 4 characters: the native side normalised whitespace.
+    await page.evaluate(() => window.nativeSelect('第一段', 5, 9));
+    assert.equal(await page.getByRole('textbox', { name: '批注问题' }).count(), 0, 'no editor opens');
+    await page.waitForFunction(() => window.__toasts.length === 1);
+    const hint = await page.evaluate(() => window.__toasts[0]);
+    assert.equal(hint.variant, 'warning');
+    assert.ok(hint.message.includes('无法定位所选文字'), hint.message);
+    assert.ok(!hint.message.includes('第一段'), 'the hint never repeats the selected text');
+    // Whitespace-only selections are equally unusable.
+    await page.evaluate(() => window.nativeSelect('   ', 0, 3));
+    await page.waitForFunction(() => window.__toasts.length === 2);
+    assert.equal(await page.evaluate(() => window.nativeOps.length), opsBefore, 'nothing is stored for an unusable selection');
+    assert.equal(await page.getByRole('textbox', { name: '批注问题' }).count(), 0);
+    assert.deepEqual(await page.evaluate(() => window.nativeDiagnostics), [], 'an unusable selection is not a degradation');
   });
   await check('selected fragment creates an annotation through the official attachment sync', async () => {
     await page.evaluate(() => window.nativeSelect('第一段', 5, 8));
@@ -309,6 +333,9 @@ try {
     assert.equal(await absent.page.evaluate(() => window.nativeAttachmentCount()), 1);
     assert.ok((await absent.page.evaluate(() => window.nativeAttachmentItems()))[0].text.includes('降级入口的问题'));
     assert.equal(absent.warnings.length, 1, 'warn stays one-shot across renders');
+    // The renderer console is invisible to the host: the one degradation is forwarded as a reason.
+    assert.deepEqual(await absent.page.evaluate(() => window.nativeDiagnostics), [{ reason: 'selection-menu-unavailable', detail: 'no selection host found' }]);
+    assert.equal(absent.warnings.length, 1);
   });
   await absent.page.close();
 
@@ -325,6 +352,7 @@ try {
     await broken.page.getByRole('button', { name: '保存批注' }).click();
     await pillOf(broken.page).waitFor({ state: 'visible' });
     assert.equal(await broken.page.evaluate(() => window.nativeAttachmentCount()), 1);
+    assert.deepEqual(await broken.page.evaluate(() => window.nativeDiagnostics), [{ reason: 'selection-menu-unavailable', detail: 'native props rejected' }]);
   });
   await broken.page.close();
   console.log(`PASS native React lifecycle: ${count} checks (streaming skip, selection menu present/absent/broken, official attachment sync, manager, external removal, manual fallback)`);

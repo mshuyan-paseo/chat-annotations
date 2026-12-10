@@ -27,9 +27,13 @@ function Composer({ agentId, hostId = 's1', fixed = true }) {
 }
 function AgentPanel({ agentId }) {
   const [mounted, setMounted] = useState(true);
+  const [spacer, setSpacer] = useState(false);
   controls.toggleMessage = () => setMounted(v => !v);
+  // A block above the messages: toggling it moves every message without touching them.
+  controls.toggleSpacer = () => setSpacer(v => !v);
   return <main data-host-panel="s1">
     <h1>聊天批注测试会话</h1>
+    {spacer && <div data-spacer="true" style={{ height: 120 }} />}
     <div data-testid="agent-chat-scroll">
       {mounted && <div data-history-row-id="r1"><article data-message-id="m1" data-testid="assistant-message"><p>这里是第一段原文。这里有重复内容，接着还是重复内容。</p><p>第二段包含 <strong>跨格式选择</strong> 的文本。</p></article></div>}
       <div data-history-row-id="r2"><article data-message-id="m2" data-testid="assistant-message"><p>另一条消息，供第二个批注使用。</p></article></div>
@@ -65,5 +69,16 @@ function App() {
     {hostB && <HostBPanel />}
   </>;
 }
+// Simulates the host streaming a reply: one text node per animation frame is
+// appended to the message, exactly the per-frame mutation rhythm of streaming.
+controls.stream = async (messageId, chunk, frames) => {
+  const target = document.querySelector(`[data-message-id="${messageId}"] p:last-child`);
+  if (!target) throw new Error('missing message ' + messageId);
+  for (let frame = 0; frame < frames; frame++) {
+    target.append(document.createTextNode(chunk));
+    await new Promise(requestAnimationFrame);
+  }
+  await new Promise(requestAnimationFrame); await new Promise(requestAnimationFrame);
+};
 window.cleanupAnnotations = contribute(client);
 createRoot(document.getElementById('root')).render(<App />);

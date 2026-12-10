@@ -21,12 +21,17 @@
  * draft storage, attachment sync) stays on public plugin APIs.
  *
  * Failure behavior: if the private structures are absent, shaped differently,
- * or injection throws, this module gives up silently (one `console.warn` per
- * plugin load) and never affects message rendering, text selection itself, or
- * sending. Users keep the message-level “批注” button and the manual-quote
- * fallback. This file contains no send interception, no hook-state mutation,
- * and no polling; re-syncs happen only when the owning component re-renders.
+ * or injection throws, this module gives up without touching message rendering,
+ * text selection itself, or sending. Users keep the message-level “批注” button
+ * and the manual-quote fallback. The owning component is told once per plugin
+ * load (`onDegraded`) so it can surface the reason in the host log, and it is
+ * told whenever the native selection event cannot be mapped onto the rendered
+ * text (`onInvalidSelection`) so the user gets a hint instead of silence.
+ * This file contains no send interception, no hook-state mutation, and no
+ * polling; re-syncs happen only when the owning component re-renders.
  */
+
+import type { MobileDiagnostic } from '../shared/mobile-rpc.ts';
 
 type Props = Record<string, any>;
 type NativeFiber = {
@@ -41,17 +46,39 @@ type NativeFiber = {
 };
 
 export type SelectionQuote = { start: number; end: number; quote: string };
+export interface SelectionMenuHooks {
+  /** The native selection event could not be mapped onto the rendered text; no editor opens. */
+  onInvalidSelection?(): void;
+  /** The private surface is unavailable. Raised once per plugin load with the failure text only. */
+  onDegraded?(report: MobileDiagnostic): void;
+}
 export interface SelectionMenuHandle {
   /** Re-apply after host re-renders; safe to call on every owning render. */
   resync(onSelect?: (selection: SelectionQuote) => void): void;
   cleanup(): void;
 }
 
+type Notifier = { warn(reason: unknown): void; invalidSelection(): void };
+/** One warning per plugin load (per bundle copy), however many components attach. */
 let warned = false;
-function warnOnce(reason: unknown): void {
-  if (warned) return;
-  warned = true;
-  console.warn('[chat-annotations] 原生选区菜单注入不可用，已降级为消息批注按钮与手动引用：', reason);
+function failureText(reason: unknown): string {
+  const text = reason instanceof Error ? reason.message : typeof reason === 'string' ? reason : '';
+  return text.replace(/\s+/g, ' ').trim().slice(0, 200) || 'unknown';
+}
+function createNotifier(hooks: SelectionMenuHooks): Notifier {
+  return {
+    warn(reason) {
+      if (warned) return;
+      warned = true;
+      console.warn('[chat-annotations] 原生选区菜单注入不可用，已降级为消息批注按钮与手动引用：', reason);
+      try { hooks.onDegraded?.({ reason: 'selection-menu-unavailable', detail: failureText(reason) }); }
+      catch { /* Reporting must never break the fallback. */ }
+    },
+    invalidSelection() {
+      try { hooks.onInvalidSelection?.(); }
+      catch { /* The hint is best effort. */ }
+    },
+  };
 }
 
 const ownedMenuItems = new WeakSet<object>();
@@ -177,7 +204,7 @@ type HostPatch = {
   cleanup: () => void;
 };
 
-function createSelectionHostPatch(fiber: NativeFiber, select: (selection: SelectionQuote) => void): HostPatch | undefined {
+function createSelectionHostPatch(fiber: NativeFiber, select: (selection: SelectionQuote) => void, notify: Notifier): HostPatch | undefined {
   const initialHost = selectionMenuHost(fiber);
   if (!initialHost) return;
   const key = initialHost.key;
@@ -196,8 +223,10 @@ function createSelectionHostPatch(fiber: NativeFiber, select: (selection: Select
     const start = e?.selection?.start ?? e?.selectionStart;
     const end = e?.selection?.end ?? e?.selectionEnd;
     const quote = e?.text ?? e?.selectedText;
-    // Rendered-text offsets from the native selection event are authoritative.
-    if (!Number.isInteger(start) || !Number.isInteger(end) || start < 0 || end <= start || typeof quote !== 'string' || !quote.trim() || quote.length !== end - start) return;
+    // Rendered-text offsets from the native selection event are authoritative;
+    // an event that fails this check cannot be anchored, so tell the user
+    // instead of leaving the tap without any effect.
+    if (!Number.isInteger(start) || !Number.isInteger(end) || start < 0 || end <= start || typeof quote !== 'string' || !quote.trim() || quote.length !== end - start) { notify.invalidSelection(); return; }
     latestSelect({ start, end, quote });
   };
   const item = { text: '批注', icon: 'text.bubble', visible: true, onPress: press };
@@ -238,7 +267,7 @@ function createSelectionHostPatch(fiber: NativeFiber, select: (selection: Select
     } catch (error) {
       if (canonical) canonical.currentProps = previousCanonical;
       patchedCanonical = undefined;
-      warnOnce(error);
+      notify.warn(error);
       return false;
     }
   }
@@ -275,17 +304,18 @@ function createSelectionHostPatch(fiber: NativeFiber, select: (selection: Select
  * Attach the “批注” selection-menu item to every selectable host inside the
  * plugin-owned message view. Event-driven: the owning component calls
  * `resync` on its renders and `cleanup` on unmount. Returns undefined when the
- * private surface is unavailable (degrade silently, one warn per load).
+ * private surface is unavailable (one warn per load, reported through `hooks`).
  */
-export function attachSelectionMenu(view: unknown, onSelect: (selection: SelectionQuote) => void): SelectionMenuHandle | undefined {
+export function attachSelectionMenu(view: unknown, onSelect: (selection: SelectionQuote) => void, hooks: SelectionMenuHooks = {}): SelectionMenuHandle | undefined {
+  const notify = createNotifier(hooks);
   try {
-    if (!view || typeof view !== 'object') { warnOnce('missing view'); return; }
+    if (!view || typeof view !== 'object') { notify.warn('missing view'); return; }
     const patches = new Map<object, HostPatch>();
     let latestSelect = onSelect;
     const reconcile = () => {
       const desired = selectionHostsInView(view);
       if (!desired.length) {
-        if (!patches.size) warnOnce('no selection host found');
+        if (!patches.size) notify.warn('no selection host found');
         for (const patch of patches.values()) patch.cleanup();
         patches.clear();
         return;
@@ -297,13 +327,13 @@ export function attachSelectionMenu(view: unknown, onSelect: (selection: Selecti
         if (existing) {
           if (!existing.sync(fiber, latestSelect)) {
             existing.cleanup(); patches.delete(key);
-            const replacement = createSelectionHostPatch(fiber, latestSelect);
+            const replacement = createSelectionHostPatch(fiber, latestSelect, notify);
             if (replacement) patches.set(key, replacement);
           }
         } else {
-          const created = createSelectionHostPatch(fiber, latestSelect);
+          const created = createSelectionHostPatch(fiber, latestSelect, notify);
           if (created) patches.set(key, created);
-          else warnOnce('injection failed');
+          else notify.warn('injection failed');
         }
       }
     };
@@ -312,7 +342,7 @@ export function attachSelectionMenu(view: unknown, onSelect: (selection: Selecti
     return {
       resync(nextSelect) {
         try { if (nextSelect) latestSelect = nextSelect; reconcile(); }
-        catch (error) { warnOnce(error); }
+        catch (error) { notify.warn(error); }
       },
       cleanup() {
         try { for (const patch of patches.values()) patch.cleanup(); }
@@ -321,7 +351,7 @@ export function attachSelectionMenu(view: unknown, onSelect: (selection: Selecti
       },
     };
   } catch (error) {
-    warnOnce(error);
+    notify.warn(error);
     return;
   }
 }

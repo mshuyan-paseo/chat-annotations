@@ -1,4 +1,4 @@
-import { defineRpc } from '@getpaseo/plugin';
+import { defineRpc, type RpcInput } from '@getpaseo/plugin';
 import { z } from 'zod';
 const scopeSchema = z.object({ serverId: z.string().min(1), workspaceId: z.string().min(1), agentId: z.string().min(1) });
 const anchorSchema = z.object({ messageId: z.string().min(1), rowId: z.string(), start: z.number().int().nonnegative(), end: z.number().int().positive(), quote: z.string().min(1), prefix: z.string(), suffix: z.string() });
@@ -16,3 +16,16 @@ const requestSchema = z.discriminatedUnion('op', [
 ]);
 export type MobileRequest = z.infer<typeof requestSchema>;
 export const mobileStateRpc = defineRpc({ name: 'mobile.annotations.state', input: requestSchema, output: z.object({ raw: z.string() }) });
+
+/**
+ * The renderer's console is not part of `paseo plugin logs`, so the native
+ * client reports a degradation through this RPC and the host side logs it.
+ * A report carries a reason code plus the failure's own text only — never the
+ * selected text or any annotation content.
+ */
+export const mobileDiagnosticRpc = defineRpc({
+  name: 'mobile.annotations.diagnostic',
+  input: z.object({ reason: z.enum(['selection-menu-unavailable']), detail: z.string().max(200) }),
+  output: z.object({ ok: z.literal(true) }),
+});
+export type MobileDiagnostic = RpcInput<typeof mobileDiagnosticRpc>;

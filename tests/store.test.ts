@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { AnnotationStore, type Persistence } from '../shared/store.ts';
+import { AnnotationStore, isQuotaExceeded, type Persistence } from '../shared/store.ts';
 const scope = { serverId: 's1', agentId: 'a1', workspaceId: 'w1' };
 const anchor = { messageId: 'm1', rowId: 'r1', start: 0, end: 2, quote: '原文', prefix: '', suffix: '后文' };
 function setup() {
@@ -73,4 +73,13 @@ test('stale revisions are rejected on update and remove', () => {
   store.update(scope, note.id, note.revision, '新问题');
   assert.throws(() => store.update(scope, note.id, note.revision, '旧修改'), /重新打开/);
   assert.throws(() => store.remove(scope, note.id, note.revision), /重新打开/);
+});
+test('a full storage quota is recognised in every shape browsers report it', () => {
+  assert.equal(isQuotaExceeded(new DOMException('Setting the value exceeded the quota.', 'QuotaExceededError')), true);
+  assert.equal(isQuotaExceeded({ name: 'NS_ERROR_DOM_QUOTA_REACHED', code: 1014 }), true);
+  assert.equal(isQuotaExceeded({ name: 'QUOTA_EXCEEDED_ERR', code: 22 }), true);
+  assert.equal(isQuotaExceeded({ name: 'QuotaExceededError' }), true);
+  assert.equal(isQuotaExceeded(new Error('磁盘已满')), false);
+  assert.equal(isQuotaExceeded({ name: 'SecurityError', code: 18 }), false);
+  assert.equal(isQuotaExceeded(null), false);
 });

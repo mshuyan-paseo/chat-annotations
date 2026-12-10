@@ -1,6 +1,17 @@
 import { formatSubmission, scopeKey, type Anchor, type Annotation, type Scope } from './model.ts';
 
 export interface Persistence { read(): string | null; write(value: string): void }
+
+export const QUOTA_MESSAGE = '浏览器本地存储空间已满，这条批注没有保存。请删除不再需要的批注，或清理浏览器存储后重试。';
+/**
+ * Browsers report a full quota as a raw English DOMException. Besides the
+ * standard name, Firefox exposes `NS_ERROR_DOM_QUOTA_REACHED` and older WebKit
+ * only the legacy code 22 (IE used 1014).
+ */
+export function isQuotaExceeded(error: unknown): boolean {
+  const e = error as { name?: unknown; code?: unknown } | null;
+  return !!e && (e.name === 'QuotaExceededError' || e.name === 'NS_ERROR_DOM_QUOTA_REACHED' || e.code === 22 || e.code === 1014);
+}
 /**
  * version 2 drops the v0.1.x send-batch ledger: Paseo now owns sending through
  * the official composer attachment, and drafts are cleared when that attachment

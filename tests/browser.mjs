@@ -204,8 +204,61 @@ try {
     await page.waitForSelector('[data-ca-scope]');
     await page.waitForFunction(() => document.querySelectorAll('[data-ca-marker]').length >= 1);
     await pill().waitFor({ state: 'visible' });
-    await page.waitForFunction(() => window.fixture.attachmentCount('a1') === 1);
     assert.equal(await page.evaluate(() => window.fixture.attachmentCount('a1')), 1);
+  });
+  await check('streaming elsewhere never re-anchors drafted messages; shifted highlights still follow', async () => {
+    const marker = page.locator('[data-ca-marker][aria-label="打开批注：复制前的问题"]');
+    await marker.waitFor({ state: 'visible' });
+    const topOf = () => marker.evaluate(el => parseFloat(el.style.top));
+    const topBefore = await topOf();
+    // Text walks are the streaming cost: the selection layer is the only
+    // createTreeWalker user, so its call count tells whether a message was re-anchored.
+    await page.evaluate(() => {
+      window.__walkers = 0; window.__nativeTreeWalker = document.createTreeWalker;
+      document.createTreeWalker = function (...args) { window.__walkers++; return window.__nativeTreeWalker.apply(document, args); };
+    });
+    try {
+      await page.evaluate(() => window.fixture.stream('m1', '流式输出新追加的一段文字，', 8));
+      assert.equal(await page.evaluate(() => window.__walkers), 0, 'a message without drafts streaming must not re-anchor other messages');
+      const topAfterStream = await topOf();
+      assert.ok(topAfterStream > topBefore, `the highlight follows its message being pushed down (${topBefore} -> ${topAfterStream})`);
+      await page.evaluate(() => window.fixture.toggleSpacer());
+      await page.waitForFunction(before => parseFloat(document.querySelector('[data-ca-marker]').style.top) > before, topAfterStream);
+      assert.equal(await page.evaluate(() => window.__walkers), 0, 'a change outside the messages must not re-anchor either');
+      await page.evaluate(() => window.fixture.toggleSpacer());
+      await page.waitForFunction(before => Math.abs(parseFloat(document.querySelector('[data-ca-marker]').style.top) - before) < 1, topAfterStream);
+      // Text inside the drafted message itself changes: its anchor is recomputed.
+      await page.evaluate(() => window.fixture.stream('m2', '（补充说明）', 3));
+      assert.ok(await page.evaluate(() => window.__walkers) > 0, 'the drafted message is re-anchored when its own text changes');
+      assert.equal(await marker.count(), 1);
+    } finally {
+      await page.evaluate(() => { document.createTreeWalker = window.__nativeTreeWalker; });
+    }
+    // Fresh DOM for the remaining checks: the streamed text was appended outside React.
+    await page.reload();
+    await page.waitForSelector('[data-ca-scope]');
+    await page.waitForFunction(() => document.querySelectorAll('[data-ca-marker]').length === 1);
+  });
+  await check('a full browser quota shows a Chinese hint and leaves the stored drafts unchanged', async () => {
+    const storedBefore = await page.evaluate(() => localStorage.getItem('paseo.chat-annotations.v2'));
+    await page.evaluate(() => {
+      const setItem = Storage.prototype.setItem;
+      window.__restoreSetItem = () => { Storage.prototype.setItem = setItem; };
+      Storage.prototype.setItem = function () {
+        throw new DOMException("Setting the value of 'paseo.chat-annotations.v2' exceeded the quota.", 'QuotaExceededError');
+      };
+    });
+    try {
+      await annotate('m2', '另一条消息', '配额不足时的问题');
+      await page.waitForFunction(() => document.querySelector('.ca-error')?.textContent);
+      assert.equal(await page.locator('.ca-error').textContent(),
+        '浏览器本地存储空间已满，这条批注没有保存。请删除不再需要的批注，或清理浏览器存储后重试。');
+      assert.equal(await page.locator('[data-ca-marker]').count(), 1, 'the unsaved draft gets no highlight');
+      assert.equal(await page.evaluate(() => localStorage.getItem('paseo.chat-annotations.v2')), storedBefore, 'nothing was written');
+    } finally {
+      await page.evaluate(() => window.__restoreSetItem());
+    }
+    await page.getByRole('button', { name: '取消', exact: true }).click();
   });
   await check('dual host: B owns its selection; A never intercepts or receives B data', async () => {
     await page.evaluate(() => window.fixture.mountHostB());

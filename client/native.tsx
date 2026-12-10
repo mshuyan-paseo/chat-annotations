@@ -1,14 +1,17 @@
 import React, { useEffect, useRef, useSyncExternalStore } from 'react';
 import { Pressable, Text, View } from 'react-native';
 import { useAgent, type PluginClientContext, type PluginScreenProps, type PluginTimelineItemProps } from '@getpaseo/plugin/client';
-import { Icon, Markdown, ScrollView, TextInput } from '@getpaseo/plugin/client/ui';
+import { Icon, Markdown, ScrollView, TextInput, useToast } from '@getpaseo/plugin/client/ui';
 import { z } from 'zod';
 import { scopeKey, type Anchor, type Scope } from '../shared/model.ts';
+import { mobileDiagnosticRpc } from '../shared/mobile-rpc.ts';
 import type { PluginRuntime } from './runtime.ts';
 import { attachSelectionMenu, type SelectionMenuHandle } from './native-selection-menu.ts';
 
 const messageSchema = z.object({ messageId: z.string(), text: z.string() });
 type MessageData = z.infer<typeof messageSchema>;
+/** Shown when the native selection menu returns a selection that cannot be anchored. */
+const INVALID_SELECTION_HINT = '无法定位所选文字，请改用消息下方的“批注”按钮。';
 
 function messageAnchor(data: MessageData): Anchor {
   const quote = data.text.trim();
@@ -36,6 +39,7 @@ export function registerNativeSurfaces(client: PluginClientContext, runtime: Plu
     useSyncExternalStore(session.subscribe, () => session.revision);
     const viewRef = useRef<any>(null);
     const menuRef = useRef<SelectionMenuHandle | undefined>(undefined);
+    const toast = useToast(), toastRef = useRef(toast); toastRef.current = toast;
     const selectRef = useRef<(selection: { start: number; end: number; quote: string }) => void>(() => {});
     selectRef.current = selection => editor.openEditor(scope, {
       messageId: props.item.data.messageId, rowId: '',
@@ -43,11 +47,16 @@ export function registerNativeSurfaces(client: PluginClientContext, runtime: Plu
     });
     useEffect(() => { if (workspaceId) void session.load().catch(() => { /* surfaced through session.error */ }); }, [session, workspaceId]);
     // Render-driven (no polling): attach on first usable render, re-sync on later
-    // renders; the private-surface module degrades silently when unavailable.
+    // renders; the private-surface module degrades without affecting rendering.
     useEffect(() => {
       if (!workspaceId) return;
       const onSelect = (selection: { start: number; end: number; quote: string }) => selectRef.current(selection);
-      if (!menuRef.current) menuRef.current = attachSelectionMenu(viewRef.current, onSelect);
+      if (!menuRef.current) menuRef.current = attachSelectionMenu(viewRef.current, onSelect, {
+        onInvalidSelection: () => toastRef.current.show(INVALID_SELECTION_HINT, { variant: 'warning' }),
+        // The renderer console is not part of the host log; forward the one
+        // degradation so it becomes visible there. Best effort only.
+        onDegraded: report => { void client.rpc(mobileDiagnosticRpc, report).catch(() => undefined); },
+      });
       else menuRef.current.resync(onSelect);
     });
     useEffect(() => () => { menuRef.current?.cleanup(); menuRef.current = undefined; }, []);

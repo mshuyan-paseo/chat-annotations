@@ -2,7 +2,7 @@
 import { Platform } from 'react-native';
 import { copyText } from '@getpaseo/plugin/client/ui';
 import type { Anchor, Annotation, Scope } from '../shared/model.ts';
-import type { Persistence } from '../shared/store.ts';
+import { isQuotaExceeded, QUOTA_MESSAGE, type Persistence } from '../shared/store.ts';
 import type { PluginRuntime } from './runtime.ts';
 
 /**
@@ -24,7 +24,10 @@ export function createWebPersistence(instanceId: string): Persistence {
   return {
     read: () => localStorage.getItem(STORAGE),
     write: value => {
-      localStorage.setItem(STORAGE, value);
+      // The editor shows the rejection message as-is: translate the browser's
+      // raw quota error, keep every other failure untouched.
+      try { localStorage.setItem(STORAGE, value); }
+      catch (error) { if (isQuotaExceeded(error)) throw new Error(QUOTA_MESSAGE); throw error; }
       // Tell the other host instances in this same window (native `storage`
       // events never fire here); each ignores its own echo by owner id.
       window.dispatchEvent(new CustomEvent(STORAGE_EVENT, { detail: { owner: instanceId } }));
@@ -227,27 +230,65 @@ export function startWebAnnotations(runtime: PluginRuntime): () => void {
     }
     return Array.from(range.getClientRects()).map(r => ({ left: Math.max(left, r.left), top: Math.max(top, r.top), right: Math.min(right, r.right), bottom: Math.min(bottom, r.bottom) })).filter(r => r.right > r.left && r.bottom > r.top);
   }
+  type MarkPlan = { note: Annotation; message: HTMLElement; range: Range; rects: ReturnType<typeof visibleRects> };
+  /** Anchors of the last pass, reused while their message keeps the same text. */
+  let plans: MarkPlan[] = [];
+  /**
+   * Messages mutated since the last pass. Their text may have changed, so only
+   * they are re-anchored (two full text walks each); every other draft keeps its
+   * Range. `null` forces a complete pass (drafts or storage changed). Rectangle
+   * positions are always measured again, so a message moved by surrounding
+   * changes still gets correct highlights without the text walk.
+   */
+  let touched: Set<HTMLElement> | null = null;
+  function touch(mutations: MutationRecord[]): void {
+    if (!touched) return;
+    for (const m of mutations) {
+      // A re-inserted element keeps its identity but was unobservable while detached.
+      for (const node of [...Array.from(m.addedNodes), ...Array.from(m.removedNodes)]) {
+        if (node instanceof Element) {
+          if (node.matches('[data-message-id]')) touched.add(node as HTMLElement);
+          for (const el of Array.from(node.querySelectorAll<HTMLElement>('[data-message-id]'))) touched.add(el);
+        }
+      }
+      const target = m.target instanceof Element ? m.target : m.target.parentElement;
+      const message = target?.closest<HTMLElement>('[data-message-id]');
+      if (message) touched.add(message);
+    }
+  }
   function renderMarks(): void {
-    const plans: { note: Annotation; rects: ReturnType<typeof visibleRects> }[] = [];
+    const affected = touched ?? undefined; touched = new Set();
+    const previous = new Map(plans.map(plan => [plan.note.id, plan]));
+    const next: MarkPlan[] = [];
     // Only panes owned by this instance: never draw into (or clear) another
     // host's selection surface.
     for (const pane of Array.from(document.querySelectorAll<HTMLElement>('[data-ca-scope]'))) {
       if (pane.dataset.caOwner !== runtime.instanceId) continue;
       const tagged = taggedScope(pane); if (!tagged) continue;
-      const scope = tagged.scope;
-      for (const note of runtime.registry.get(scope).store.drafts(scope)) {
-        const candidates = Array.from(pane.querySelectorAll<HTMLElement>('[data-message-id]')).filter(el => el.dataset.messageId === note.anchor.messageId &&
+      const scope = tagged.scope, notes = runtime.registry.get(scope).store.drafts(scope);
+      if (!notes.length) continue;
+      const messages = pane.querySelectorAll<HTMLElement>('[data-message-id]');
+      for (const note of notes) {
+        const candidates = Array.from(messages).filter(el => el.dataset.messageId === note.anchor.messageId &&
           (!note.anchor.rowId || el.closest<HTMLElement>('[data-history-row-id]')?.dataset.historyRowId === note.anchor.rowId));
         if (candidates.length !== 1) continue;
-        const message = candidates[0], range = anchoredRange(message, note.anchor); if (!range) continue;
-        const rects = visibleRects(message, range); if (!rects.length) continue;
-        plans.push({ note, rects });
+        const message = candidates[0];
+        const kept = affected && !affected.has(message) ? previous.get(note.id) : undefined;
+        let plan = kept?.message === message ? kept : undefined;
+        if (!plan) {
+          const range = anchoredRange(message, note.anchor); if (!range) continue;
+          plan = { note, message, range, rects: [] };
+        }
+        plan.note = note; plan.rects = visibleRects(message, plan.range);
+        if (!plan.rects.length) continue;
+        next.push(plan);
       }
     }
-    const signature = JSON.stringify(plans);
+    plans = next;
+    const signature = JSON.stringify(next.map(({ note, rects }) => ({ note, rects })));
     if (signature === marksSignature) return; marksSignature = signature; marks.replaceChildren();
     const placed: { x: number; y: number }[] = [];
-    for (const { note, rects } of plans) {
+    for (const { note, rects } of next) {
       for (const r of rects) { const h = document.createElement('span'); h.className = 'ca-highlight'; Object.assign(h.style, { left: `${r.left}px`, top: `${r.top}px`, width: `${r.right - r.left}px`, height: `${r.bottom - r.top}px` }); marks.append(h); }
       const last = rects.at(-1)!;
       const marker = button('', () => editor(note, note.anchor, { left: last.left, bottom: last.bottom }, note), 'ca-marker'); marker.append(annotationIcon());
@@ -261,10 +302,13 @@ export function startWebAnnotations(runtime: PluginRuntime): () => void {
   }
   function refresh(): void { if (!disposed) renderMarks(); }
   function schedule(): void { if (!frame && !disposed) frame = requestAnimationFrame(() => { frame = 0; refresh(); }); }
+  /** Drafts or shared storage changed: rebuild every anchor on the next frame. */
+  function rescheduleAll(): void { if (!disposed) { touched = null; schedule(); } }
   function outside(e: PointerEvent): void { if (popup && e.target instanceof Node && !popup.contains(e.target)) closePopup(); }
   function escape(e: KeyboardEvent): void { if (e.key === 'Escape' && popup) { e.stopPropagation(); closePopup(); } }
   function externalStorageChange(): void {
-    runtime.registry.reloadWebStorage(); closePopup(); refresh();
+    runtime.registry.reloadWebStorage(); closePopup();
+    if (!disposed) { touched = null; refresh(); }
   }
   function storage(e: StorageEvent): void {
     if (e.key !== STORAGE) return;
@@ -277,10 +321,11 @@ export function startWebAnnotations(runtime: PluginRuntime): () => void {
   }
   const observer = new MutationObserver(mutations => {
     if (mutations.every(m => m.target instanceof Element && m.target.closest(OWN))) return;
+    touch(mutations);
     schedule();
   });
   observer.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['data-ca-scope', 'data-ca-owner'] });
-  const unsubscribe = runtime.registry.subscribe(schedule);
+  const unsubscribe = runtime.registry.subscribe(rescheduleAll);
   document.addEventListener('contextmenu', contextMenu, true);
   document.addEventListener('keydown', escape, true);
   document.addEventListener('pointerdown', outside, true);
