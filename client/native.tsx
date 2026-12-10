@@ -54,8 +54,9 @@ export function registerNativeSurfaces(client: PluginClientContext, runtime: Plu
       if (!menuRef.current) menuRef.current = attachSelectionMenu(viewRef.current, onSelect, {
         onInvalidSelection: () => toastRef.current.show(INVALID_SELECTION_HINT, { variant: 'warning' }),
         // The renderer console is not part of the host log; forward the one
-        // degradation so it becomes visible there. Best effort only.
-        onDegraded: report => { void client.rpc(mobileDiagnosticRpc, report).catch(() => undefined); },
+        // degradation so it becomes visible there. A report that fails to
+        // send lets the selection menu report the next failure again.
+        onDegraded: report => client.rpc(mobileDiagnosticRpc, report),
       });
       else menuRef.current.resync(onSelect);
     });

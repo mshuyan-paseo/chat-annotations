@@ -28,10 +28,13 @@ export const Icon = ({ name }) => <span data-icon={name} />;
 // Markdown double: in 'present'/'broken' modes it exposes the private native
 // selection surface (viewConfig + canonical + setNativeProps) on a fake fiber
 // branch attached to the owning plugin View, exactly the shape the isolated
-// injector probes. In 'absent' mode nothing private is exposed.
+// injector probes. In 'absent' mode nothing private is exposed. In 'late' mode
+// it appears only once the test sets window.__nativeSurfaceReady, i.e. on a
+// later render than the one the plugin first synced on.
 export const Markdown = ({ children }) => {
   const attach = node => {
     if (!node || menuMode === 'absent') return;
+    if (menuMode === 'late' && !window.__nativeSurfaceReady) return;
     const owner = node.parentElement;
     if (!owner || owner.__internalInstanceHandle) return;
     const baseProps = { markdown: String(children), contextMenuItems: [], onContextMenuItemPress: undefined };
@@ -118,6 +121,8 @@ window.nativeRemoveAttachment = () => {
   if (item) { state.attachments = state.attachments.filter(a => a !== item); emit(); }
 };
 window.nativeMenuItems = () => document.querySelector('[data-markdown]')?.__nativeProps?.contextMenuItems ?? [];
+// Re-render every subscribed component, as a draft or attachment change does.
+window.nativeRerender = () => emit();
 window.nativeSelect = (selectedText, start, end) => {
   const handler = document.querySelector('[data-markdown]')?.__nativeProps?.onContextMenuItemPress;
   if (!handler) throw new Error('no injected selection handler');
@@ -181,7 +186,9 @@ import React from 'react';
 import { createRoot } from 'react-dom/client';
 import contribute from './index.client.ts';
 import { client, Pills, PluginMessage, ManualScreenHost } from 'native-test-host';
+import * as selectionMenu from './client/native-selection-menu.ts';
 window.stopNativeAnnotations = contribute(client);
+window.EMPTY_SYNC_PASSES_BEFORE_REPORT = selectionMenu.EMPTY_SYNC_PASSES_BEFORE_REPORT;
 function App() {
   return <>
     <PluginMessage messageId="m1" text="历史回复的第一段内容。" />
@@ -320,24 +327,64 @@ try {
 
   // ---- private surface absent: silent degradation ----
   const absent = await openPage('?menu=absent');
-  await check('private surface absent: no throw, one warn, fallback entries still work', async () => {
+  await check('private surface absent: no throw, fallback entries still work, one report after repeated empty syncs', async () => {
     await absent.page.waitForSelector('[data-markdown]');
     await absent.page.waitForTimeout(300);
     assert.equal(await absent.page.evaluate(() => window.nativeMenuItems().length), 0);
     assert.deepEqual(absent.errors, []);
-    assert.equal(absent.warnings.length, 1);
+    // No host on the first syncs. That can still be a view that is not ready, so it is
+    // only written to the console; one console line stands for one render pass.
+    const threshold = await absent.page.evaluate(() => window.EMPTY_SYNC_PASSES_BEFORE_REPORT);
+    assert.deepEqual(await absent.page.evaluate(() => window.nativeDiagnostics), [], 'nothing is reported before the threshold');
+    const consoleOnly = () => absent.warnings.filter(text => text.includes('暂未找到')).length;
+    const passesAtMount = consoleOnly();
+    assert.ok(passesAtMount >= 1, 'the absence is visible in the console');
+    assert.ok(passesAtMount < threshold, 'fewer passes than the threshold have elapsed since mounting');
+    let passes = passesAtMount;
+    while (passes < threshold) {
+      await absent.page.evaluate(() => window.nativeRerender());
+      passes++;
+    }
+    await absent.page.waitForFunction(() => window.nativeDiagnostics.length === 1);
+    assert.deepEqual(await absent.page.evaluate(() => window.nativeDiagnostics), [{ reason: 'selection-menu-unavailable', detail: 'no selection host found' }]);
+    assert.equal(absent.warnings.filter(text => text.includes('已降级')).length, 1, 'the persistent absence is announced once');
+    assert.equal(consoleOnly(), passes, 'one console line per empty render pass');
+    await absent.page.evaluate(() => window.nativeRerender());
+    await absent.page.waitForTimeout(200);
+    assert.equal(await absent.page.evaluate(() => window.nativeDiagnostics.length), 1, 'the report stays one-shot across renders');
+    assert.equal(absent.warnings.filter(text => text.includes('已降级')).length, 1);
     await absent.page.getByRole('button', { name: '批注这条消息' }).click();
     await absent.page.getByRole('textbox', { name: '批注问题' }).fill('降级入口的问题');
     await absent.page.getByRole('button', { name: '保存批注' }).click();
     await pillOf(absent.page).waitFor({ state: 'visible' });
     assert.equal(await absent.page.evaluate(() => window.nativeAttachmentCount()), 1);
     assert.ok((await absent.page.evaluate(() => window.nativeAttachmentItems()))[0].text.includes('降级入口的问题'));
-    assert.equal(absent.warnings.length, 1, 'warn stays one-shot across renders');
     // The renderer console is invisible to the host: the one degradation is forwarded as a reason.
-    assert.deepEqual(await absent.page.evaluate(() => window.nativeDiagnostics), [{ reason: 'selection-menu-unavailable', detail: 'no selection host found' }]);
-    assert.equal(absent.warnings.length, 1);
+    assert.equal(await absent.page.evaluate(() => window.nativeDiagnostics.length), 1);
+    assert.equal(absent.warnings.filter(text => text.includes('已降级')).length, 1);
   });
   await absent.page.close();
+
+  // ---- private surface appears on a later render: a transient absence is no degradation ----
+  const late = await openPage('?menu=late');
+  await check('private surface not ready on the first sync: nothing reported, menu works once it appears', async () => {
+    await late.page.waitForSelector('[data-markdown]');
+    await late.page.waitForTimeout(300);
+    assert.equal(await late.page.evaluate(() => window.nativeMenuItems().length), 0);
+    assert.deepEqual(late.errors, []);
+    assert.deepEqual(await late.page.evaluate(() => window.nativeDiagnostics), [], 'a view without a selection host yet is not reported');
+    assert.ok(!late.warnings.some(text => text.includes('已降级')), 'and not announced as a degradation');
+    await late.page.evaluate(() => { window.__nativeSurfaceReady = true; window.nativeRerender(); });
+    await late.page.waitForFunction(() => window.nativeMenuItems().some(item => item.text === '批注'));
+    assert.deepEqual(await late.page.evaluate(() => window.nativeDiagnostics), [], 'the host appearing later clears the absence');
+    assert.ok(!late.warnings.some(text => text.includes('已降级')));
+    await late.page.evaluate(() => window.nativeSelect('第一段', 5, 8));
+    await late.page.getByRole('textbox', { name: '批注问题' }).fill('稍后出现后的问题');
+    await late.page.getByRole('button', { name: '保存批注' }).click();
+    await pillOf(late.page).waitFor({ state: 'visible' });
+    assert.ok((await late.page.evaluate(() => window.nativeAttachmentItems()))[0].text.includes('第一段'));
+  });
+  await late.page.close();
 
   // ---- private surface broken: injection throws, still silent ----
   const broken = await openPage('?menu=broken');

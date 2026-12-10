@@ -24,9 +24,12 @@
  * or injection throws, this module gives up without touching message rendering,
  * text selection itself, or sending. Users keep the message-level “批注” button
  * and the manual-quote fallback. The owning component is told once per plugin
- * load (`onDegraded`) so it can surface the reason in the host log, and it is
- * told whenever the native selection event cannot be mapped onto the rendered
- * text (`onInvalidSelection`) so the user gets a hint instead of silence.
+ * load (`onDegraded`) so it can surface the reason in the host log: a private
+ * surface that is missing or fails is reported at once, while a view that
+ * merely shows no selection host yet is reported only after repeated sync
+ * passes of all views stay empty. It is also told whenever the native selection
+ * event cannot be mapped onto the rendered text (`onInvalidSelection`) so the
+ * user gets a hint instead of silence.
  * This file contains no send interception, no hook-state mutation, and no
  * polling; re-syncs happen only when the owning component re-renders.
  */
@@ -49,8 +52,11 @@ export type SelectionQuote = { start: number; end: number; quote: string };
 export interface SelectionMenuHooks {
   /** The native selection event could not be mapped onto the rendered text; no editor opens. */
   onInvalidSelection?(): void;
-  /** The private surface is unavailable. Raised once per plugin load with the failure text only. */
-  onDegraded?(report: MobileDiagnostic): void;
+  /**
+   * The private surface is unavailable, at most once per plugin load. A returned promise that
+   * rejects means the report was not delivered: the next failure reports again.
+   */
+  onDegraded?(report: MobileDiagnostic): unknown;
 }
 export interface SelectionMenuHandle {
   /** Re-apply after host re-renders; safe to call on every owning render. */
@@ -58,22 +64,58 @@ export interface SelectionMenuHandle {
   cleanup(): void;
 }
 
-type Notifier = { warn(reason: unknown): void; invalidSelection(): void };
-/** One warning per plugin load (per bundle copy), however many components attach. */
+type Notifier = { degraded(reason: unknown): void; noHost(): void; invalidSelection(): void };
+/** One report per plugin load (per bundle copy), however many components attach. */
 let warned = false;
+/** The degradation is announced in the console once, whether or not its report is delivered. */
+let announced = false;
 function failureText(reason: unknown): string {
   const text = reason instanceof Error ? reason.message : typeof reason === 'string' ? reason : '';
   return text.replace(/\s+/g, ' ').trim().slice(0, 200) || 'unknown';
 }
+
+/**
+ * Render passes in which no view found a selection host before that counts as a degradation.
+ * Every owning component syncs once per render; one pass covers the syncs of all components of
+ * one render round. A message that mounts before its Markdown host view is ready syncs twice
+ * without any user action (on mounting, then on the re-render after its drafts load), so two
+ * empty passes can be a start-up state that the next render clears. A third pass without any
+ * host anywhere means the absence outlasted that start-up.
+ */
+export const EMPTY_SYNC_PASSES_BEFORE_REPORT = 3;
+let emptyPasses = 0, passOpen = false, passFoundHost = false, passNotifier: Notifier | undefined;
+/** The pass is judged once every component has synced for this render. */
+function closePass(): void {
+  passOpen = false;
+  emptyPasses = passFoundHost ? 0 : emptyPasses + 1;
+  if (emptyPasses >= EMPTY_SYNC_PASSES_BEFORE_REPORT) passNotifier?.degraded('no selection host found');
+}
+function openPass(): void { passOpen = true; passFoundHost = false; void Promise.resolve().then(closePass); }
+function syncFoundHost(): void { if (!passOpen) openPass(); passFoundHost = true; }
+function syncFoundNoHost(notify: Notifier): void {
+  if (passOpen) return;
+  passNotifier = notify;
+  console.warn('[chat-annotations] 暂未找到原生选区菜单宿主，重新渲染后会再次尝试。');
+  openPass();
+}
 function createNotifier(hooks: SelectionMenuHooks): Notifier {
   return {
-    warn(reason) {
+    /** The private surface is unavailable for good: reported now, once per plugin load. */
+    degraded(reason) {
+      // The console line is written once; the report is retried while it fails to be delivered.
+      if (!announced) { announced = true; console.warn('[chat-annotations] 原生选区菜单注入不可用，已降级为消息批注按钮与手动引用：', reason); }
       if (warned) return;
-      warned = true;
-      console.warn('[chat-annotations] 原生选区菜单注入不可用，已降级为消息批注按钮与手动引用：', reason);
-      try { hooks.onDegraded?.({ reason: 'selection-menu-unavailable', detail: failureText(reason) }); }
-      catch { /* Reporting must never break the fallback. */ }
+      try {
+        const reporting = hooks.onDegraded?.({ reason: 'selection-menu-unavailable', detail: failureText(reason) });
+        if (typeof (reporting as PromiseLike<unknown> | undefined)?.then === 'function') {
+          // Hold the one report while it is being sent; one that fails to send releases it.
+          warned = true;
+          void Promise.resolve(reporting).then(undefined, () => { warned = false; });
+        } else warned = true;
+      } catch { /* Not delivered: the next failure reports again. */ }
     },
+    /** The view shows no selection host, which a later render may change: counted per pass. */
+    noHost() { syncFoundNoHost(this); },
     invalidSelection() {
       try { hooks.onInvalidSelection?.(); }
       catch { /* The hint is best effort. */ }
@@ -267,7 +309,7 @@ function createSelectionHostPatch(fiber: NativeFiber, select: (selection: Select
     } catch (error) {
       if (canonical) canonical.currentProps = previousCanonical;
       patchedCanonical = undefined;
-      notify.warn(error);
+      notify.degraded(error);
       return false;
     }
   }
@@ -303,23 +345,26 @@ function createSelectionHostPatch(fiber: NativeFiber, select: (selection: Select
 /**
  * Attach the “批注” selection-menu item to every selectable host inside the
  * plugin-owned message view. Event-driven: the owning component calls
- * `resync` on its renders and `cleanup` on unmount. Returns undefined when the
- * private surface is unavailable (one warn per load, reported through `hooks`).
+ * `resync` on its renders and `cleanup` on unmount. Returns undefined when
+ * no host could be patched. A private surface that is missing or fails is
+ * reported at once through `hooks`; a view that merely shows no host yet is
+ * only reported once repeated sync passes of all views stay empty.
  */
 export function attachSelectionMenu(view: unknown, onSelect: (selection: SelectionQuote) => void, hooks: SelectionMenuHooks = {}): SelectionMenuHandle | undefined {
   const notify = createNotifier(hooks);
   try {
-    if (!view || typeof view !== 'object') { notify.warn('missing view'); return; }
+    if (!view || typeof view !== 'object') { notify.degraded('missing view'); return; }
     const patches = new Map<object, HostPatch>();
     let latestSelect = onSelect;
     const reconcile = () => {
       const desired = selectionHostsInView(view);
       if (!desired.length) {
-        if (!patches.size) notify.warn('no selection host found');
+        notify.noHost();
         for (const patch of patches.values()) patch.cleanup();
         patches.clear();
         return;
       }
+      syncFoundHost();
       const desiredKeys = new Set(desired.map(host => host.key));
       for (const [key, patch] of patches) if (!desiredKeys.has(key)) { patch.cleanup(); patches.delete(key); }
       for (const { key, fiber } of desired) {
@@ -329,11 +374,12 @@ export function attachSelectionMenu(view: unknown, onSelect: (selection: Selecti
             existing.cleanup(); patches.delete(key);
             const replacement = createSelectionHostPatch(fiber, latestSelect, notify);
             if (replacement) patches.set(key, replacement);
+            else notify.degraded('injection failed');
           }
         } else {
           const created = createSelectionHostPatch(fiber, latestSelect, notify);
           if (created) patches.set(key, created);
-          else notify.warn('injection failed');
+          else notify.degraded('injection failed');
         }
       }
     };
@@ -342,7 +388,7 @@ export function attachSelectionMenu(view: unknown, onSelect: (selection: Selecti
     return {
       resync(nextSelect) {
         try { if (nextSelect) latestSelect = nextSelect; reconcile(); }
-        catch (error) { notify.warn(error); }
+        catch (error) { notify.degraded(error); }
       },
       cleanup() {
         try { for (const patch of patches.values()) patch.cleanup(); }
@@ -351,7 +397,7 @@ export function attachSelectionMenu(view: unknown, onSelect: (selection: Selecti
       },
     };
   } catch (error) {
-    notify.warn(error);
+    notify.degraded(error);
     return;
   }
 }
