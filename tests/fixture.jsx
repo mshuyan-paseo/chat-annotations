@@ -38,6 +38,8 @@ function AgentPanel({ agentId }) {
       {mounted && <div data-history-row-id="r1"><article data-message-id="m1" data-testid="assistant-message"><p>这里是第一段原文。这里有重复内容，接着还是重复内容。</p><p>第二段包含 <strong>跨格式选择</strong> 的文本。</p></article></div>}
       <div data-history-row-id="r2"><article data-message-id="m2" data-testid="assistant-message"><p>另一条消息，供第二个批注使用。</p></article></div>
       <div data-history-row-id="r3"><article data-message-id="m3" data-testid="assistant-message"><p>公式前的文本<span className="katex"><span className="katex-mathml">HIDDEN_MATHML</span><span className="katex-html" aria-hidden="true">VISIBLE_MATH</span></span>公式后的文本</p></article></div>
+      {/* A long lead before the quoted words, so the lead can be rewritten without touching the 32 characters an anchor keeps as context. */}
+      <div data-history-row-id="r4"><article data-message-id="m4" data-testid="assistant-message"><p>这一段是结论之前的铺垫文字，用来把正文撑开一些，使引用位置前面有足够多的内容：被引用的关键结论，后面还有一句结尾。</p></article></div>
     </div>
     <Composer agentId={agentId} />
   </main>;

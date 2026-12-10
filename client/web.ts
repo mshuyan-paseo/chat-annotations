@@ -324,7 +324,10 @@ export function startWebAnnotations(runtime: PluginRuntime): () => void {
     touch(mutations);
     schedule();
   });
-  observer.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['data-ca-scope', 'data-ca-owner'] });
+  // characterData: a text node rewritten in place (instead of nodes being added or removed)
+  // changes the text of its message. `touch` attributes such a mutation to the message of the
+  // text node's parent, so only that message is anchored again.
+  observer.observe(document.body, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ['data-ca-scope', 'data-ca-owner'] });
   const unsubscribe = runtime.registry.subscribe(rescheduleAll);
   document.addEventListener('contextmenu', contextMenu, true);
   document.addEventListener('keydown', escape, true);

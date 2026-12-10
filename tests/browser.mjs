@@ -40,7 +40,9 @@ async function annotate(message, quote, question, occurrence = 0) {
       if (start + quote.length > offset && start + quote.length <= end) r.setEnd(node, start + quote.length - offset);
       offset = end;
     }
-    getSelection().removeAllRanges(); getSelection().addRange(r); const rect = r.getBoundingClientRect();
+    getSelection().removeAllRanges(); getSelection().addRange(r);
+    // The first line of the selection: a quote that wraps has a bounding box whose centre falls between its lines.
+    const rect = r.getClientRects()[0];
     return { x: rect.x + 3, y: rect.y + rect.height / 2 };
   }, { message, quote, occurrence });
   await page.mouse.click(pos.x, pos.y, { button: 'right' });
@@ -235,6 +237,62 @@ try {
       await page.evaluate(() => { document.createTreeWalker = window.__nativeTreeWalker; });
     }
     // Fresh DOM for the remaining checks: the streamed text was appended outside React.
+    await page.reload();
+    await page.waitForSelector('[data-ca-scope]');
+    await page.waitForFunction(() => document.querySelectorAll('[data-ca-marker]').length === 1);
+  });
+  await check('text rewritten in place before a drafted quote re-anchors it, even when another change triggers the frame', async () => {
+    const quote = '被引用的关键结论';
+    await annotate('m4', quote, '原位改写的问题');
+    await page.locator('[data-ca-marker][aria-label="打开批注：原位改写的问题"]').waitFor({ state: 'visible' });
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    // The highlights drawn inside the message, next to where the quoted words are now.
+    const measure = () => page.evaluate(quote => {
+      const message = document.querySelector('[data-message-id="m4"]');
+      const node = message.querySelector('p').firstChild, start = node.data.indexOf(quote);
+      const range = document.createRange(); range.setStart(node, start); range.setEnd(node, start + quote.length);
+      const box = rect => ({ left: rect.left, top: rect.top, right: rect.right, bottom: rect.bottom });
+      const band = message.getBoundingClientRect();
+      return {
+        quoted: [...range.getClientRects()].map(box),
+        highlights: [...document.querySelectorAll('.ca-highlight')].map(el => el.getBoundingClientRect())
+          .filter(rect => rect.top >= band.top - 1 && rect.bottom <= band.bottom + 1).map(box),
+      };
+    }, quote);
+    // A highlight is the range's rectangle plus its 2px bottom border (`.ca-highlight`).
+    const same = (a, b) => a.length === b.length && a.every((r, i) => ['left', 'top', 'right'].every(side => Math.abs(r[side] - b[i][side]) <= 1) && Math.abs(r.bottom - b[i].bottom) <= 3);
+    const before = await measure();
+    assert.ok(same(before.highlights, before.quoted), `the highlight starts on the quoted words: ${JSON.stringify(before)}`);
+    // Count the text walks of the frames that follow the rewrite.
+    await page.evaluate(() => {
+      window.__walkers = 0; window.__nativeTreeWalker = document.createTreeWalker;
+      document.createTreeWalker = function (...args) { window.__walkers++; return window.__nativeTreeWalker.apply(document, args); };
+    });
+    try {
+      await page.evaluate(() => {
+        // The lead of the same text node is rewritten in place (6 characters become 8). A Range
+        // kept from the previous frame no longer covers the quoted words: Chromium collapses it
+        // to the start of the rewritten node, so it has no width and the draft loses its
+        // highlight and marker until a later full pass.
+        const node = document.querySelector('[data-message-id="m4"] p').firstChild;
+        node.data = '改写后的开头文字' + node.data.slice(6);
+        // A node change outside the messages: before characterData was observed, it alone drew the frame.
+        window.fixture.toggleSpacer();
+      });
+      await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => requestAnimationFrame(resolve)))));
+    } finally {
+      await page.evaluate(() => { document.createTreeWalker = window.__nativeTreeWalker; });
+    }
+    const after = await measure();
+    assert.ok(after.quoted.length > 0);
+    assert.ok(same(after.highlights, after.quoted), `the highlight still covers the quoted words: ${JSON.stringify(after)}`);
+    assert.equal(await page.locator('[data-ca-marker][aria-label="打开批注：原位改写的问题"]').count(), 1, 'the draft keeps its marker');
+    assert.ok(await page.evaluate(() => window.__walkers) > 0, 'the drafted message is walked again: its text changed in place');
+    await page.evaluate(() => window.fixture.toggleSpacer());
+    await page.locator('[data-ca-marker][aria-label="打开批注：原位改写的问题"]').click();
+    await page.getByRole('button', { name: '删除', exact: true }).click();
+    await page.waitForFunction(() => document.querySelectorAll('[data-ca-marker]').length === 1);
+    // Fresh DOM for the remaining checks: the lead was rewritten outside React.
     await page.reload();
     await page.waitForSelector('[data-ca-scope]');
     await page.waitForFunction(() => document.querySelectorAll('[data-ca-marker]').length === 1);
