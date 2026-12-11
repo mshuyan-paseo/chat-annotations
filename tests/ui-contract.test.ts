@@ -6,14 +6,13 @@ import test, { type TestContext } from "node:test";
 import { checkUiContract } from "../scripts/check-ui-contract.mjs";
 
 /**
- * COMMON-R6 §3.2.4 / §5.4 unit coverage for the host-settings UI layout contract gate (canonical
- * v2 implementation, reused verbatim). Required scenarios: ① real plugin source is U1-U5 clean;
- * ② one violating fixture per rule U1-U5 is caught with the exact line (U5: multi-element
- * Fragments in SettingsCard child slots, and component roots returning multi-row Fragments);
- * ③ compliant compositions (SettingsCard > Fragment > single conditional SettingsSwitch,
- * .map(() => <SettingsRow key/>) directly in the card, one conditional per row, keyed arrays,
- * component root-returning a single SettingsAction or a whole SettingsCard, SidebarRow trailing)
- * produce no false positives.
+ * COMMON-R6 §6 / canonical-v3 unit coverage for the static host-settings UI contract gate
+ * (FAST HINT ONLY: U1/U3/U4/U5a; canonical v3 implementation reused verbatim). The U2 ancestor
+ * heuristic and the U5b component-root rule were removed in v3 — structural correctness is
+ * proven by scripts/ui-structure runtime tests in applicable repos; this repo is N/A for G2
+ * (its client code uses no host settings components). Scenarios: ① real source clean;
+ * ② U1/U3/U4/U5a violating fixtures caught with exact lines; ③ compliant compositions and the
+ * v3 removals produce no static violations; local-module reachability / server-only isolation.
  */
 
 async function makeFixture(t: TestContext, files: Record<string, string>): Promise<string> {
@@ -36,7 +35,7 @@ function lineOf(source: string, marker: string): number {
   return index + 1;
 }
 
-test("ui-contract: ① real chat-annotations client source is U1-U5 clean", () => {
+test("ui-contract: ① real chat-annotations client source is U1/U3/U4/U5a clean (v3 fast hint)", () => {
   const result = checkUiContract();
   assert.deepEqual(result.violations, []);
   assert.ok(result.scanned.length >= 3, "client entry graph must include the annotation screens");
@@ -64,34 +63,6 @@ test("ui-contract: ② U1 — SettingsSection.trailing is caught with its exact 
   assert.equal(violation.rule, "U1");
   assert.equal(violation.line, lineOf(source, "trailing="));
   assert.ok(violation.file.endsWith("index.client.tsx"));
-});
-
-test("ui-contract: ② U2 — row components embedded in View/Pressable are caught with exact lines", async (t) => {
-  const source = [
-    'import { Pressable, View } from "react-native";',
-    'import { SettingsCard, SettingsSwitch } from "@getpaseo/plugin/client/ui";',
-    "export default function Fixture() {",
-    "  return (",
-    "    <SettingsCard>",
-    "      <View>",
-    '        <SettingsSwitch label="inline" value={true} onValueChange={() => {}} />',
-    "      </View>",
-    "      <Pressable onPress={() => {}}>",
-    '        <SettingsSwitch label="pressable" value={false} onValueChange={() => {}} />',
-    "      </Pressable>",
-    "    </SettingsCard>",
-    "  );",
-    "}",
-    "",
-  ].join("\n");
-  const dir = await makeFixture(t, { "index.client.tsx": source });
-  const result = checkUiContract(dir);
-  assert.equal(result.violations.length, 2);
-  assert.ok(result.violations.every((v) => v.rule === "U2"));
-  assert.deepEqual(
-    result.violations.map((v) => v.line),
-    [lineOf(source, 'label="inline"'), lineOf(source, 'label="pressable"')],
-  );
 });
 
 test("ui-contract: ② U3 — empty and whitespace-only labels are caught with exact lines", async (t) => {
@@ -138,8 +109,8 @@ test("ui-contract: ② U4 — nested SettingsCard is caught at any JSX depth", a
   ].join("\n");
   const dir = await makeFixture(t, { "index.client.tsx": source });
   const result = checkUiContract(dir);
-  // The inner card nests (U4). The inner SettingsRow sits in a SettingsCard, so U2 stays quiet;
-  // the outer card's direct View child is not a row component, so only one violation is expected.
+  // v3 keeps U4 (same-file JSX nesting). The inner row's position is no longer statically
+  // judged (U2 removed); only the nested card is reported.
   assert.equal(result.violations.length, 1);
   assert.equal(result.violations[0]!.rule, "U4");
   const innerCardLine = source
@@ -150,7 +121,7 @@ test("ui-contract: ② U4 — nested SettingsCard is caught at any JSX depth", a
   assert.equal(result.violations[0]!.line, innerCardLine);
 });
 
-test("ui-contract: ② U5 — {cond && <>two rows</>} in a SettingsCard child slot is caught with its exact line", async (t) => {
+test("ui-contract: ② U5a — {cond && <>two rows</>} in a SettingsCard child slot is caught with its exact line", async (t) => {
   const source = [
     'import { SettingsCard, SettingsRow } from "@getpaseo/plugin/client/ui";',
     "export default function Fixture({ cond }: { cond: boolean }) {",
@@ -177,7 +148,7 @@ test("ui-contract: ② U5 — {cond && <>two rows</>} in a SettingsCard child sl
   assert.match(violation.message, /Fragment/);
 });
 
-test("ui-contract: ② U5 — a .map callback returning <Fragment key> with two rows is caught with its exact line", async (t) => {
+test("ui-contract: ② U5a — a .map callback returning <Fragment key> with two rows is caught with its exact line", async (t) => {
   const source = [
     'import { Fragment } from "react";',
     'import { SettingsCard, SettingsRow } from "@getpaseo/plugin/client/ui";',
@@ -205,8 +176,9 @@ test("ui-contract: ② U5 — a .map callback returning <Fragment key> with two 
   assert.match(violation.message, /Fragment/);
 });
 
-test("ui-contract: ② U5 — a component root-returning a Fragment with two settings rows is caught with its exact line", async (t) => {
+test("ui-contract: v3 scope — the removed U2 heuristic and U5b component-root rule stay statically silent", async (t) => {
   const source = [
+    'import { View } from "react-native";',
     'import { SettingsCard, SettingsRow } from "@getpaseo/plugin/client/ui";',
     "function TwoRows() {",
     "  return (",
@@ -219,6 +191,9 @@ test("ui-contract: ② U5 — a component root-returning a Fragment with two set
     "export default function Fixture() {",
     "  return (",
     "    <SettingsCard>",
+    "      <View>",
+    '        <SettingsRow label="embedded" />',
+    "      </View>",
     "      <TwoRows />",
     "    </SettingsCard>",
     "  );",
@@ -226,42 +201,11 @@ test("ui-contract: ② U5 — a component root-returning a Fragment with two set
     "",
   ].join("\n");
   const dir = await makeFixture(t, { "index.client.tsx": source });
+  // Under v2 this fixture produced U2 (row inside View) + U5b (TwoRows root fragment). v3
+  // removed both static rules (runtime G2 covers the harmful call-site-dependent cases), so
+  // the fast hint must report nothing here. Pins the v3 contract against accidental re-adds.
   const result = checkUiContract(dir);
-  // The call site <TwoRows/> is ONE card child (not a Fragment), so only the component's root
-  // return is reported (U5b); the rows inside keep U2 quiet via the return-context exemption.
-  assert.equal(result.violations.length, 1);
-  const violation = result.violations[0]!;
-  assert.equal(violation.rule, "U5");
-  assert.equal(violation.line, lineOf(source, "<>"));
-  assert.ok(violation.file.endsWith("index.client.tsx"));
-  assert.match(violation.message, /TwoRows/);
-});
-
-test("ui-contract: ② U5 — a concise-arrow component returning <>{items.map(...)}</> is caught with its exact line", async (t) => {
-  const source = [
-    'import { SettingsCard, SettingsRow } from "@getpaseo/plugin/client/ui";',
-    "const ConditionalRows = ({ items }: { items: string[] }) => (",
-    "  <>",
-    '    {items.map((item) => <SettingsRow key={item} label={item} />)}',
-    "  </>",
-    ");",
-    "export default function Fixture() {",
-    "  return (",
-    "    <SettingsCard>",
-    '      <ConditionalRows items={["a", "b"]} />',
-    "    </SettingsCard>",
-    "  );",
-    "}",
-    "",
-  ].join("\n");
-  const dir = await makeFixture(t, { "index.client.tsx": source });
-  const result = checkUiContract(dir);
-  assert.equal(result.violations.length, 1);
-  const violation = result.violations[0]!;
-  assert.equal(violation.rule, "U5");
-  assert.equal(violation.line, lineOf(source, "<>"));
-  assert.ok(violation.file.endsWith("index.client.tsx"));
-  assert.match(violation.message, /ConditionalRows/);
+  assert.deepEqual(result.violations, []);
 });
 
 test("ui-contract: ③ compliant compositions produce no false positives", async (t) => {
@@ -306,15 +250,19 @@ test("ui-contract: ③ compliant compositions produce no false positives", async
   assert.deepEqual(result.violations, []);
 });
 
-test("ui-contract: rows reachable through local modules are scanned; server-only files are not", async (t) => {
+test("ui-contract: violations reachable through local modules are scanned; server-only files are not", async (t) => {
   const screen = [
-    'import { View } from "react-native";',
-    'import { SettingsRow } from "@getpaseo/plugin/client/ui";',
-    "export function Screen() {",
+    'import { SettingsCard, SettingsRow } from "@getpaseo/plugin/client/ui";',
+    "export function Screen({ cond }: { cond: boolean }) {",
     "  return (",
-    "    <View>",
-    '      <SettingsRow label="nested" />',
-    "    </View>",
+    "    <SettingsCard>",
+    "      {cond && (",
+    "        <>",
+    '          <SettingsRow label="a" />',
+    '          <SettingsRow label="b" />',
+    "        </>",
+    "      )}",
+    "    </SettingsCard>",
     "  );",
     "}",
     "",
@@ -323,12 +271,12 @@ test("ui-contract: rows reachable through local modules are scanned; server-only
     "index.client.tsx": 'import { Screen } from "./screen";\nexport default Screen;\n',
     "screen.tsx": screen,
     // A server-only file with the same violation must NOT be scanned by the UI gate.
-    "index.server.ts": 'import { View } from "react-native";\nexport const x = View;\n',
+    "index.server.tsx": screen,
   });
   const result = checkUiContract(dir);
   assert.equal(result.violations.length, 1);
-  assert.equal(result.violations[0]!.rule, "U2");
+  assert.equal(result.violations[0]!.rule, "U5");
   assert.ok(result.violations[0]!.file.endsWith("screen.tsx"));
-  assert.equal(result.violations[0]!.line, lineOf(screen, 'label="nested"'));
-  assert.ok(!result.scanned.some((file) => file.endsWith("index.server.ts")));
+  assert.equal(result.violations[0]!.line, lineOf(screen, "<>"));
+  assert.ok(!result.scanned.some((file) => file.endsWith("index.server.tsx")));
 });
