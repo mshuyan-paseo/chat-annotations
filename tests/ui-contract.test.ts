@@ -6,11 +6,13 @@ import test, { type TestContext } from "node:test";
 import { checkUiContract } from "../scripts/check-ui-contract.mjs";
 
 /**
- * COMMON-R6 §3.2.4 unit coverage for the host-settings UI layout contract gate (canonical
- * dsh-orchestrator@acd8102 implementation, reused verbatim). Required scenarios: ① real plugin
- * source is clean; ② one violating fixture per rule U1-U4 is caught with the exact line;
- * ③ compliant compositions (SettingsCard > Fragment > conditional SettingsSwitch,
- * .map(() => SettingsRow), custom component root-returning SettingsAction, SidebarRow trailing)
+ * COMMON-R6 §3.2.4 / §5.4 unit coverage for the host-settings UI layout contract gate (canonical
+ * v2 implementation, reused verbatim). Required scenarios: ① real plugin source is U1-U5 clean;
+ * ② one violating fixture per rule U1-U5 is caught with the exact line (U5: multi-element
+ * Fragments in SettingsCard child slots, and component roots returning multi-row Fragments);
+ * ③ compliant compositions (SettingsCard > Fragment > single conditional SettingsSwitch,
+ * .map(() => <SettingsRow key/>) directly in the card, one conditional per row, keyed arrays,
+ * component root-returning a single SettingsAction or a whole SettingsCard, SidebarRow trailing)
  * produce no false positives.
  */
 
@@ -34,7 +36,7 @@ function lineOf(source: string, marker: string): number {
   return index + 1;
 }
 
-test("ui-contract: ① real chat-annotations client source is U1-U4 clean", () => {
+test("ui-contract: ① real chat-annotations client source is U1-U5 clean", () => {
   const result = checkUiContract();
   assert.deepEqual(result.violations, []);
   assert.ok(result.scanned.length >= 3, "client entry graph must include the annotation screens");
@@ -148,6 +150,120 @@ test("ui-contract: ② U4 — nested SettingsCard is caught at any JSX depth", a
   assert.equal(result.violations[0]!.line, innerCardLine);
 });
 
+test("ui-contract: ② U5 — {cond && <>two rows</>} in a SettingsCard child slot is caught with its exact line", async (t) => {
+  const source = [
+    'import { SettingsCard, SettingsRow } from "@getpaseo/plugin/client/ui";',
+    "export default function Fixture({ cond }: { cond: boolean }) {",
+    "  return (",
+    "    <SettingsCard>",
+    "      {cond && (",
+    "        <>",
+    '          <SettingsRow label="a" />',
+    '          <SettingsRow label="b" />',
+    "        </>",
+    "      )}",
+    "    </SettingsCard>",
+    "  );",
+    "}",
+    "",
+  ].join("\n");
+  const dir = await makeFixture(t, { "index.client.tsx": source });
+  const result = checkUiContract(dir);
+  assert.equal(result.violations.length, 1);
+  const violation = result.violations[0]!;
+  assert.equal(violation.rule, "U5");
+  assert.equal(violation.line, lineOf(source, "<>"));
+  assert.ok(violation.file.endsWith("index.client.tsx"));
+  assert.match(violation.message, /Fragment/);
+});
+
+test("ui-contract: ② U5 — a .map callback returning <Fragment key> with two rows is caught with its exact line", async (t) => {
+  const source = [
+    'import { Fragment } from "react";',
+    'import { SettingsCard, SettingsRow } from "@getpaseo/plugin/client/ui";',
+    "export default function Fixture({ items }: { items: string[] }) {",
+    "  return (",
+    "    <SettingsCard>",
+    "      {items.map((item) => (",
+    "        <Fragment key={item}>",
+    "          <SettingsRow label={item} />",
+    '          <SettingsRow label={`${item} detail`} />',
+    "        </Fragment>",
+    "      ))}",
+    "    </SettingsCard>",
+    "  );",
+    "}",
+    "",
+  ].join("\n");
+  const dir = await makeFixture(t, { "index.client.tsx": source });
+  const result = checkUiContract(dir);
+  assert.equal(result.violations.length, 1);
+  const violation = result.violations[0]!;
+  assert.equal(violation.rule, "U5");
+  assert.equal(violation.line, lineOf(source, "<Fragment key="));
+  assert.ok(violation.file.endsWith("index.client.tsx"));
+  assert.match(violation.message, /Fragment/);
+});
+
+test("ui-contract: ② U5 — a component root-returning a Fragment with two settings rows is caught with its exact line", async (t) => {
+  const source = [
+    'import { SettingsCard, SettingsRow } from "@getpaseo/plugin/client/ui";',
+    "function TwoRows() {",
+    "  return (",
+    "    <>",
+    '      <SettingsRow label="a" />',
+    '      <SettingsRow label="b" />',
+    "    </>",
+    "  );",
+    "}",
+    "export default function Fixture() {",
+    "  return (",
+    "    <SettingsCard>",
+    "      <TwoRows />",
+    "    </SettingsCard>",
+    "  );",
+    "}",
+    "",
+  ].join("\n");
+  const dir = await makeFixture(t, { "index.client.tsx": source });
+  const result = checkUiContract(dir);
+  // The call site <TwoRows/> is ONE card child (not a Fragment), so only the component's root
+  // return is reported (U5b); the rows inside keep U2 quiet via the return-context exemption.
+  assert.equal(result.violations.length, 1);
+  const violation = result.violations[0]!;
+  assert.equal(violation.rule, "U5");
+  assert.equal(violation.line, lineOf(source, "<>"));
+  assert.ok(violation.file.endsWith("index.client.tsx"));
+  assert.match(violation.message, /TwoRows/);
+});
+
+test("ui-contract: ② U5 — a concise-arrow component returning <>{items.map(...)}</> is caught with its exact line", async (t) => {
+  const source = [
+    'import { SettingsCard, SettingsRow } from "@getpaseo/plugin/client/ui";',
+    "const ConditionalRows = ({ items }: { items: string[] }) => (",
+    "  <>",
+    '    {items.map((item) => <SettingsRow key={item} label={item} />)}',
+    "  </>",
+    ");",
+    "export default function Fixture() {",
+    "  return (",
+    "    <SettingsCard>",
+    '      <ConditionalRows items={["a", "b"]} />',
+    "    </SettingsCard>",
+    "  );",
+    "}",
+    "",
+  ].join("\n");
+  const dir = await makeFixture(t, { "index.client.tsx": source });
+  const result = checkUiContract(dir);
+  assert.equal(result.violations.length, 1);
+  const violation = result.violations[0]!;
+  assert.equal(violation.rule, "U5");
+  assert.equal(violation.line, lineOf(source, "<>"));
+  assert.ok(violation.file.endsWith("index.client.tsx"));
+  assert.match(violation.message, /ConditionalRows/);
+});
+
 test("ui-contract: ③ compliant compositions produce no false positives", async (t) => {
   const source = [
     'import { Fragment } from "react";',
@@ -156,14 +272,15 @@ test("ui-contract: ③ compliant compositions produce no false positives", async
     "function CustomAction() {",
     '  return <SettingsAction label="root action" actionLabel="go" onPress={() => {}} />;',
     "}",
-    "function ConditionalRows({ items }: { items: string[] }) {",
+    "function WholeCard() {",
     "  return (",
-    "    <>",
-    '      {items.map((item) => <SettingsRow key={item} label={item} />)}',
-    "    </>",
+    "    <SettingsCard>",
+    '      <SettingsRow label="card row 1" />',
+    '      <SettingsRow label="card row 2" />',
+    "    </SettingsCard>",
     "  );",
     "}",
-    "export default function Fixture({ cond }: { cond: boolean }) {",
+    "export default function Fixture({ cond, items }: { cond: boolean; items: string[] }) {",
     "  return (",
     '    <SettingsSection title="t">',
     "      <SettingsCard>",
@@ -171,9 +288,13 @@ test("ui-contract: ③ compliant compositions produce no false positives", async
     '          {cond && <SettingsSwitch label="x" value={cond} onValueChange={() => {}} />}',
     "        </Fragment>",
     '        {cond ? <SettingsRow label="yes" /> : <SettingsRow label="no" />}',
+    '        {cond && <SettingsRow label="per-row a" />}',
+    '        {cond && <SettingsRow label="per-row b" />}',
+    '        {cond && [<SettingsRow key="a" label="keyed a" />, <SettingsRow key="b" label="keyed b" />]}',
+    '        {items.map((item) => <SettingsRow key={item} label={item} />)}',
     "        <CustomAction />",
-    "        <ConditionalRows items={['a', 'b']} />",
     "      </SettingsCard>",
+    "      <WholeCard />",
     '      <SidebarRow icon="Plus" trailing={<Icon name="ChevronRight" />} onPress={() => {}} />',
     "    </SettingsSection>",
     "  );",
