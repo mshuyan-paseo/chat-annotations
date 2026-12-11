@@ -27,7 +27,8 @@
  * load (`onDegraded`) so it can surface the reason in the host log: a private
  * surface that is missing or fails is reported at once, while a view that
  * merely shows no selection host yet is reported only after repeated sync
- * passes of all views stay empty. It is also told whenever the native selection
+ * passes of all views stay empty; that report is released when a selection
+ * host turns up again, so a real failure after it is still reported. It is also told whenever the native selection
  * event cannot be mapped onto the rendered text (`onInvalidSelection`) so the
  * user gets a hint instead of silence.
  * This file contains no send interception, no hook-state mutation, and no
@@ -53,7 +54,8 @@ export interface SelectionMenuHooks {
   /** The native selection event could not be mapped onto the rendered text; no editor opens. */
   onInvalidSelection?(): void;
   /**
-   * The private surface is unavailable, at most once per plugin load. A returned promise that
+   * The private surface is unavailable, at most once per plugin load. A report made because
+   * no selection host was found is released when one turns up again. A returned promise that
    * rejects means the report was not delivered: the next failure reports again.
    */
   onDegraded?(report: MobileDiagnostic): unknown;
@@ -64,9 +66,16 @@ export interface SelectionMenuHandle {
   cleanup(): void;
 }
 
-type Notifier = { degraded(reason: unknown): void; noHost(): void; invalidSelection(): void };
+type Notifier = { degraded(reason: unknown, transient?: boolean): void; noHost(): void; invalidSelection(): void };
 /** One report per plugin load (per bundle copy), however many components attach. */
 let warned = false;
+/**
+ * The one report was spent on "no selection host found". That absence can be a transition
+ * (a message off screen, a host view not mounted yet), so a host that turns up later
+ * releases the report for the failure that follows. A report spent on a deterministic
+ * failure stays spent.
+ */
+let warnedByNoHost = false;
 /** The degradation is announced in the console once, whether or not its report is delivered. */
 let announced = false;
 function failureText(reason: unknown): string {
@@ -88,10 +97,15 @@ let emptyPasses = 0, passOpen = false, passFoundHost = false, passNotifier: Noti
 function closePass(): void {
   passOpen = false;
   emptyPasses = passFoundHost ? 0 : emptyPasses + 1;
-  if (emptyPasses >= EMPTY_SYNC_PASSES_BEFORE_REPORT) passNotifier?.degraded('no selection host found');
+  if (emptyPasses >= EMPTY_SYNC_PASSES_BEFORE_REPORT) passNotifier?.degraded('no selection host found', true);
 }
 function openPass(): void { passOpen = true; passFoundHost = false; void Promise.resolve().then(closePass); }
-function syncFoundHost(): void { if (!passOpen) openPass(); passFoundHost = true; }
+function syncFoundHost(): void {
+  if (!passOpen) openPass();
+  passFoundHost = true;
+  // A host is back, so the absence the one report was spent on was only a transition.
+  if (warnedByNoHost) { warned = false; warnedByNoHost = false; emptyPasses = 0; }
+}
 function syncFoundNoHost(notify: Notifier): void {
   if (passOpen) return;
   passNotifier = notify;
@@ -100,17 +114,21 @@ function syncFoundNoHost(notify: Notifier): void {
 }
 function createNotifier(hooks: SelectionMenuHooks): Notifier {
   return {
-    /** The private surface is unavailable for good: reported now, once per plugin load. */
-    degraded(reason) {
+    /**
+     * The private surface is unavailable: reported now, once per plugin load. `transient`
+     * marks a report spent on an absence that a later render may disprove.
+     */
+    degraded(reason, transient = false) {
       // The console line is written once; the report is retried while it fails to be delivered.
       if (!announced) { announced = true; console.warn('[chat-annotations] 原生选区菜单注入不可用，已降级为消息批注按钮与手动引用：', reason); }
       if (warned) return;
       try {
         const reporting = hooks.onDegraded?.({ reason: 'selection-menu-unavailable', detail: failureText(reason) });
+        warnedByNoHost = transient;
         if (typeof (reporting as PromiseLike<unknown> | undefined)?.then === 'function') {
           // Hold the one report while it is being sent; one that fails to send releases it.
           warned = true;
-          void Promise.resolve(reporting).then(undefined, () => { warned = false; });
+          void Promise.resolve(reporting).then(undefined, () => { warned = false; warnedByNoHost = false; });
         } else warned = true;
       } catch { /* Not delivered: the next failure reports again. */ }
     },

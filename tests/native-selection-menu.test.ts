@@ -108,3 +108,34 @@ test('after a successful report no further failure is reported', async () => {
     assert.equal(console.lines.filter(line => String(line[0]).includes('已降级')).length, 0);
   } finally { console.restore(); }
 });
+
+test('a host that comes back releases a report that was spent on a transient absence', async () => {
+  const attempts: unknown[] = [];
+  const console = captureConsole();
+  try {
+    const reporting: SelectionMenuHooks = { onDegraded: report => { attempts.push(report); } };
+    // A pass that finds a host starts the empty-pass count over, whatever came before.
+    await hostedPass(reporting);
+    // Three passes with no host anywhere: the absence is reported once.
+    for (let pass = 0; pass < EMPTY_SYNC_PASSES_BEFORE_REPORT; pass++) await emptyPass(reporting);
+    assert.deepEqual(attempts, [{ reason: 'selection-menu-unavailable', detail: 'no selection host found' }]);
+    const announcements = () => console.lines.filter(line => String(line[0]).includes('已降级')).length;
+    const announcedSoFar = announcements();
+    // The absence was a transition: a host is back, for example a message scrolled into view.
+    await hostedPass(reporting);
+    // A real degradation follows: it must reach the host log, not be swallowed as "already reported".
+    assert.equal(attachSelectionMenu(null, select, reporting), undefined);
+    assert.deepEqual(attempts, [
+      { reason: 'selection-menu-unavailable', detail: 'no selection host found' },
+      { reason: 'selection-menu-unavailable', detail: 'missing view' },
+    ]);
+    // The deterministic failure keeps its own rule: one report per plugin load.
+    assert.equal(attachSelectionMenu(null, select, reporting), undefined);
+    assert.equal(attempts.length, 2, 'a deterministic failure is reported once');
+    await hostedPass(reporting);
+    assert.equal(attachSelectionMenu(null, select, reporting), undefined);
+    assert.equal(attempts.length, 2, 'a host coming back does not release a deterministic report');
+    // Releasing the report does not announce the degradation in the console a second time.
+    assert.equal(announcements(), announcedSoFar, 'the console is not told twice');
+  } finally { console.restore(); }
+});
