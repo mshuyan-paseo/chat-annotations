@@ -15,6 +15,7 @@
   "scripts": {
     "test": "node --experimental-strip-types --test tests/*.test.ts",
     "typecheck": "tsc --noEmit",
+    "build:check": "node scripts/check-import-boundary.mjs && node scripts/check-ui-contract.mjs",
     "test:browser": "node tests/browser.mjs",
     "test:native-ui": "node tests/native-ui.mjs"
   },
