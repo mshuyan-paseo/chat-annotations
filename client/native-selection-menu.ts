@@ -76,6 +76,13 @@ let warned = false;
  * failure stays spent.
  */
 let warnedByNoHost = false;
+/**
+ * Generation of the report that currently holds the one lock. Every actual send
+ * captures `++reportEpoch`, and a host recovery that releases a transient report
+ * bumps it too. A late rejection only releases the lock when its captured epoch is
+ * still current, so a stale RPC failure can never free a newer report's lock (C3).
+ */
+let reportEpoch = 0;
 /** The degradation is announced in the console once, whether or not its report is delivered. */
 let announced = false;
 function failureText(reason: unknown): string {
@@ -104,7 +111,9 @@ function syncFoundHost(): void {
   if (!passOpen) openPass();
   passFoundHost = true;
   // A host is back, so the absence the one report was spent on was only a transition.
-  if (warnedByNoHost) { warned = false; warnedByNoHost = false; emptyPasses = 0; }
+  // Bumping the epoch invalidates any still-in-flight report's late rejection: it
+  // no longer owns the lock, so it must not release the next report's lock.
+  if (warnedByNoHost) { warned = false; warnedByNoHost = false; emptyPasses = 0; ++reportEpoch; }
 }
 function syncFoundNoHost(notify: Notifier): void {
   if (passOpen) return;
@@ -127,8 +136,14 @@ function createNotifier(hooks: SelectionMenuHooks): Notifier {
         warnedByNoHost = transient;
         if (typeof (reporting as PromiseLike<unknown> | undefined)?.then === 'function') {
           // Hold the one report while it is being sent; one that fails to send releases it.
+          // Capture this report's generation so a LATE rejection only frees the lock
+          // while this report still owns it (a host recovery or a newer report bumps it).
+          const epoch = ++reportEpoch;
           warned = true;
-          void Promise.resolve(reporting).then(undefined, () => { warned = false; warnedByNoHost = false; });
+          void Promise.resolve(reporting).then(undefined, () => {
+            if (epoch !== reportEpoch) return;
+            warned = false; warnedByNoHost = false;
+          });
         } else warned = true;
       } catch { /* Not delivered: the next failure reports again. */ }
     },
