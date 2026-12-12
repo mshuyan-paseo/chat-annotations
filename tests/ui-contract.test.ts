@@ -6,13 +6,15 @@ import test, { type TestContext } from "node:test";
 import { checkUiContract } from "../scripts/check-ui-contract.mjs";
 
 /**
- * COMMON-R6 §6 / canonical-v3 unit coverage for the static host-settings UI contract gate
- * (FAST HINT ONLY: U1/U3/U4/U5a; canonical v3 implementation reused verbatim). The U2 ancestor
- * heuristic and the U5b component-root rule were removed in v3 — structural correctness is
- * proven by scripts/ui-structure runtime tests in applicable repos; this repo is N/A for G2
- * (its client code uses no host settings components). Scenarios: ① real source clean;
- * ② U1/U3/U4/U5a violating fixtures caught with exact lines; ③ compliant compositions and the
- * v3 removals produce no static violations; local-module reachability / server-only isolation.
+ * COMMON-R6 §6 / canonical-v3 (v3-r3) unit coverage for the static host-settings UI contract
+ * gate (FAST HINT ONLY: U1/U3/U4/U5a; canonical implementation reused verbatim). v3-r3 extends
+ * U1 to SettingsGroup and to literal SettingsCard/Settings* rows inside info/trailing. The U2
+ * ancestor heuristic and the U5b component-root rule were removed in v3 — structural
+ * correctness is proven by scripts/ui-structure runtime tests in applicable repos; this repo
+ * is N/A for G2 (its client code uses no host settings components). Scenarios: ① real source
+ * clean; ② U1/U3/U4/U5a violating fixtures caught with exact lines; ③ compliant compositions
+ * and the v3 removals produce no static violations; local-module reachability / server-only
+ * isolation.
  */
 
 async function makeFixture(t: TestContext, files: Record<string, string>): Promise<string> {
@@ -44,7 +46,7 @@ test("ui-contract: ① real chat-annotations client source is U1/U3/U4/U5a clean
   assert.ok(result.scanned.some((file) => file.endsWith("native.tsx")));
 });
 
-test("ui-contract: ② U1 — SettingsSection.trailing is caught with its exact line", async (t) => {
+test("ui-contract: ② U1 — SettingsSection.trailing is caught with its exact line (presence + literal row)", async (t) => {
   const source = [
     'import { SettingsCard, SettingsRow, SettingsSection } from "@getpaseo/plugin/client/ui";',
     "export default function Fixture() {",
@@ -58,11 +60,41 @@ test("ui-contract: ② U1 — SettingsSection.trailing is caught with its exact 
   ].join("\n");
   const dir = await makeFixture(t, { "index.client.tsx": source });
   const result = checkUiContract(dir);
-  assert.equal(result.violations.length, 1);
-  const violation = result.violations[0]!;
-  assert.equal(violation.rule, "U1");
-  assert.equal(violation.line, lineOf(source, "trailing="));
-  assert.ok(violation.file.endsWith("index.client.tsx"));
+  // v3-r3: trailing presence AND literal Settings* rows inside trailing are both U1.
+  assert.equal(result.violations.length, 2);
+  assert.ok(result.violations.every((v) => v.rule === "U1"));
+  assert.deepEqual(
+    result.violations.map((v) => v.line),
+    [lineOf(source, "trailing="), lineOf(source, "trailing=")],
+  );
+  assert.ok(result.violations.every((v) => v.file.endsWith("index.client.tsx")));
+});
+
+test("ui-contract: ② U1 extension (v3-r3) — SettingsGroup info/trailing with literal cards/rows are caught with exact lines", async (t) => {
+  const source = [
+    'import { SettingsCard, SettingsGroup, SettingsRow } from "@getpaseo/plugin/client/ui";',
+    "export default function Fixture() {",
+    "  return (",
+    "    <SettingsGroup",
+    '      title="g"',
+    '      info={<SettingsCard><SettingsRow label="in-info" /></SettingsCard>}',
+    '      trailing={<SettingsRow label="in-trailing" />}',
+    "    >",
+    '      <SettingsCard><SettingsRow label="body" /></SettingsCard>',
+    "    </SettingsGroup>",
+    "  );",
+    "}",
+    "",
+  ].join("\n");
+  const dir = await makeFixture(t, { "index.client.tsx": source });
+  const result = checkUiContract(dir);
+  // info containing a literal card+row (1 U1), trailing presence (1 U1), trailing row (1 U1).
+  assert.equal(result.violations.length, 3);
+  assert.ok(result.violations.every((v) => v.rule === "U1"));
+  assert.deepEqual(
+    result.violations.map((v) => v.line),
+    [lineOf(source, "info="), lineOf(source, "trailing="), lineOf(source, "trailing=")],
+  );
 });
 
 test("ui-contract: ② U3 — empty and whitespace-only labels are caught with exact lines", async (t) => {
