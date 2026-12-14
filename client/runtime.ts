@@ -16,6 +16,17 @@ export interface PluginRuntime {
   registry: SessionRegistry;
   sync: AttachmentSync;
   editor: EditorController;
+  /**
+   * Web-only hook invoked after a composer pane is (re)tagged, so the selection
+   * layer can re-evaluate whether any draft is active. Never set on native.
+   */
+  onPaneTagged?: () => void;
+  /**
+   * Web/desktop only: annotate the current DOM selection and open the editor.
+   * Returns false when nothing owned by this instance is selected, so the
+   * keybinding stays inert instead of opening an empty editor.
+   */
+  annotateSelection?: () => boolean;
 }
 
 let sequence = 0;

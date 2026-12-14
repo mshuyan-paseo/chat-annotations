@@ -22,6 +22,8 @@ export interface AnnotationSession {
   remove(id: string, revision: number): Promise<void>;
   clear(): Promise<void>;
   subscribe(listener: () => void): () => void;
+  /** One UI owner holds the session open; the returned function releases it. */
+  retain(): () => void;
 }
 
 export type StateCall = (request: MobileRequest) => Promise<MobileStateSnapshot>;
@@ -33,6 +35,14 @@ function readOnlyStore(raw: string): AnnotationStore {
   return new AnnotationStore({ read: () => raw, write: () => { throw new Error('批注存储不可写。'); } });
 }
 
+/**
+ * How long an unreferenced session waits before releasing its host
+ * subscription. A short grace period keeps a just-closed tab from tearing down
+ * and immediately recreating the same subscription (selection handlers and a
+ * popover can briefly share a scope).
+ */
+export const SESSION_IDLE_LEASE_MS = 10_000;
+
 class HostSession implements AnnotationSession {
   readonly scope: Scope;
   store: AnnotationStore = readOnlyStore(emptyRaw);
@@ -40,6 +50,8 @@ class HostSession implements AnnotationSession {
   error = '';
   revision = 0;
   private disposed = false;
+  private refCount = 0;
+  private idleTimer?: ReturnType<typeof setTimeout>;
   private listeners = new Set<() => void>();
   private queue: Promise<unknown> = Promise.resolve();
   private loading?: Promise<void>;
@@ -48,12 +60,69 @@ class HostSession implements AnnotationSession {
   private lastSeq = -1;
   private call: StateCall;
   private subscribeState: StateSubscribe;
-  constructor(scope: Scope, call: StateCall, subscribeState: StateSubscribe) {
+  private onIdle?: (session: HostSession) => void;
+  private idleLeaseMs: number;
+  constructor(
+    scope: Scope,
+    call: StateCall,
+    subscribeState: StateSubscribe,
+    options: { idleLeaseMs?: number; onIdle?: (session: HostSession) => void } = {},
+  ) {
     this.scope = scope; this.call = call; this.subscribeState = subscribeState;
+    this.idleLeaseMs = options.idleLeaseMs ?? SESSION_IDLE_LEASE_MS;
+    this.onIdle = options.onIdle;
+    if (this.onIdle) this.scheduleIdleDispose();
   }
   /** Arrow property: safe to pass unbound to useSyncExternalStore. */
   subscribe = (listener: () => void): (() => void) => { this.listeners.add(listener); return () => { this.listeners.delete(listener); }; };
-  private emit(): void { if (this.disposed) return; this.revision++; for (const listener of [...this.listeners]) listener(); }
+  private emit(): void {
+    if (this.disposed) return;
+    this.revision++;
+    for (const listener of [...this.listeners]) listener();
+    // An unreferenced session whose drafts just emptied (send/clear, locally or
+    // from another device) can release its subscription after the grace period.
+    if (this.refCount === 0) this.scheduleIdleDispose();
+  }
+  /**
+   * Registers one UI owner of this session and returns its idempotent release.
+   * While any owner holds a reference the host subscription stays alive.
+   */
+  retain(): () => void {
+    this.refCount++;
+    this.cancelIdleDispose();
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      this.refCount = Math.max(0, this.refCount - 1);
+      if (this.refCount === 0) this.scheduleIdleDispose();
+    };
+  }
+  private cancelIdleDispose(): void {
+    if (this.idleTimer === undefined) return;
+    clearTimeout(this.idleTimer);
+    this.idleTimer = undefined;
+  }
+  private scheduleIdleDispose(): void {
+    if (this.disposed || this.refCount > 0 || this.idleTimer !== undefined) return;
+    this.idleTimer = setTimeout(() => {
+      this.idleTimer = undefined;
+      this.disposeIfIdle();
+    }, this.idleLeaseMs);
+    // A plugin lease must never keep a Node test process alive.
+    (this.idleTimer as { unref?: () => void }).unref?.();
+  }
+  /**
+   * Releases the host subscription and forgets the session once nothing mounts
+   * it and no unsent draft needs mirroring. Drafts keep the session alive so a
+   * later send/clear from any device is still observed.
+   */
+  private disposeIfIdle(): void {
+    if (this.disposed || this.refCount > 0) return;
+    if (this.store.drafts(this.scope).length > 0) return;
+    this.dispose();
+    this.onIdle?.(this);
+  }
   /**
    * Apply a host snapshot unless it is stale: within one epoch only a strictly
    * newer seq may overwrite local state, because RPC responses and subscription
@@ -93,9 +162,15 @@ class HostSession implements AnnotationSession {
   clear(): Promise<void> { return this.request({ op: 'clear', scope: this.scope }); }
   dispose(): void {
     this.disposed = true;
+    this.cancelIdleDispose();
     this.unsubscribe?.(); this.unsubscribe = undefined;
     this.listeners.clear();
   }
+}
+
+export interface SessionRegistryOptions {
+  /** Overrides the idle grace period (tests use a short lease). */
+  idleLeaseMs?: number;
 }
 
 export class SessionRegistry {
@@ -103,7 +178,10 @@ export class SessionRegistry {
   private globalListeners = new Set<() => void>();
   private call: StateCall;
   private subscribeState: StateSubscribe;
-  constructor(call: StateCall, subscribeState: StateSubscribe) { this.call = call; this.subscribeState = subscribeState; }
+  private idleLeaseMs?: number;
+  constructor(call: StateCall, subscribeState: StateSubscribe, options: SessionRegistryOptions = {}) {
+    this.call = call; this.subscribeState = subscribeState; this.idleLeaseMs = options.idleLeaseMs;
+  }
   /** Fires whenever any session's drafts change, including remote pushes and post-send cleanup. */
   subscribe(listener: () => void): () => void {
     this.globalListeners.add(listener);
@@ -117,11 +195,22 @@ export class SessionRegistry {
     this.sessions.clear();
     this.globalListeners.clear();
   }
+  /**
+   * One session per scope. Callers that mount UI must also call
+   * `session.retain()`; a session without references releases its host
+   * subscription after the idle grace period (and only once its drafts are
+   * empty), so transient handler lookups cannot accumulate watch subscriptions.
+   */
   get(scope: Scope): AnnotationSession {
     const key = scopeKey(scope);
     let session = this.sessions.get(key);
     if (!session) {
-      session = new HostSession(scope, this.call, this.subscribeState);
+      session = new HostSession(scope, this.call, this.subscribeState, {
+        ...(this.idleLeaseMs !== undefined ? { idleLeaseMs: this.idleLeaseMs } : {}),
+        onIdle: idle => {
+          if (this.sessions.get(key) === idle) this.sessions.delete(key);
+        },
+      });
       session.subscribe(() => { for (const listener of [...this.globalListeners]) listener(); });
       this.sessions.set(key, session);
     }

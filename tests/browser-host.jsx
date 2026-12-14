@@ -81,6 +81,7 @@ export const useComposers = selector => {
   return [composerFor(selector.agentId ?? 'a1', hostId)];
 };
 export const useAgent = (id, selector) => selector({ workspaceId: 'w1' });
+export const useAgents = () => [];
 const flat = style => Array.isArray(style) ? Object.assign({}, ...style.map(flat)) : typeof style === 'function' ? flat(style({ pressed: false })) : typeof style === 'object' ? style : {};
 export const View = forwardRef(function View({ children, style, ...rest }, ref) {
   return <div ref={ref} style={flat(style)} aria-label={rest.accessibilityLabel} role={rest.accessibilityRole}>{children}</div>;
@@ -209,6 +210,8 @@ export function createClient(hostId = 's1') {
     subscribe: (contract, input, onEvent) => hostSubscribe(hostId, contract, input, onEvent),
     addAttachmentSource(source) { reg.attachmentSources.push(source); return () => { const i = reg.attachmentSources.indexOf(source); if (i >= 0) reg.attachmentSources.splice(i, 1); }; },
     addComposerPillItem(item) { reg.pillItems.push(item); emit(); return () => { const i = reg.pillItems.indexOf(item); if (i >= 0) reg.pillItems.splice(i, 1); emit(); }; },
+    addAction() { return () => {}; },
+    addKeybinding() { return () => {}; },
     composers(selector) { return [composerFor(selector.agentId ?? 'a1', hostId)]; },
   };
 }

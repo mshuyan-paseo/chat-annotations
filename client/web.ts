@@ -1,8 +1,26 @@
-/// <reference lib="dom" />
 import { Platform } from 'react-native';
 import { copyText } from '@getpaseo/plugin/client/ui';
 import type { Anchor, Annotation, Scope } from '../shared/model.ts';
 import type { PluginRuntime } from './runtime.ts';
+import {
+  cancelFrame,
+  domGlobals,
+  FILTER_ACCEPT,
+  FILTER_REJECT,
+  isDomElement,
+  isDomNode,
+  nextFrame,
+  SHOW_TEXT,
+  type DomDocument,
+  type DomElement,
+  type DomEvent,
+  type DomMutationRecord,
+  type DomNode,
+  type DomRange,
+  type DomRectLike,
+  type DomSelection,
+  type DomWindow,
+} from './dom.ts';
 
 /**
  * Web-only selection surface. All DOM access lives in this platform-guarded
@@ -10,6 +28,9 @@ import type { PluginRuntime } from './runtime.ts';
  * pushes) with no polling. Drafts are persisted on the host and arrive through
  * the session registry's subscription; sending is never intercepted: drafts
  * ride the official composer attachment maintained by the shared sync.
+ *
+ * DOM types come from `./dom.ts` (a minimal structural surface) rather than
+ * `lib="dom"`, which Paseo forbids in plugin bundles that also run on native.
  */
 const OWN = '[data-ca-owned]';
 /** Mirrors Paseo 0.20.3's own rendered-text extraction: hidden KaTeX MathML and
@@ -17,66 +38,75 @@ const OWN = '[data-ca-owned]';
  * tolerated by clamping selection endpoints to the nearest visible text. */
 const EXCLUDED = `button,[role="button"],script,style,[aria-hidden="true"],.katex-mathml,annotation,annotation-xml,[data-paseo-markdown-ignore="true"],${OWN}`;
 
+/** The live document/window; only reached on web, where every caller guards. */
+function doc(): DomDocument { return domGlobals.document!; }
+function win(): DomWindow { return domGlobals.window!; }
+function cssOf(element: DomElement) {
+  return domGlobals.getComputedStyle?.(element) ?? { overflowY: 'visible', overflowX: 'visible' };
+}
+function currentSelection(): DomSelection | null { return domGlobals.getSelection?.() ?? null; }
+
 /**
  * Tags the agent pane that contains both the chat scroll area and this pill's
  * composer, so a selection in a message row can be attributed to the exact
  * host/workspace/agent without reading any host internals. The scope itself
  * comes from public pill props, never from the DOM.
  */
-export function tagComposerPane(node: unknown, scope: Scope, ownerId: string): void {
-  if (Platform.OS !== 'web' || typeof document === 'undefined' || !(node instanceof Element)) return;
-  for (let el: Element | null = node; el; el = el.parentElement) {
+export function tagComposerPane(node: unknown, scope: Scope, ownerId: string, onTagged?: () => void): void {
+  if (Platform.OS !== 'web' || !domGlobals.document || !isDomElement(node)) return;
+  for (let el: DomElement | null = node; el; el = el.parentElement) {
     const chats = el.querySelectorAll('[data-testid="agent-chat-scroll"]');
     if (chats.length === 1) {
-      (el as HTMLElement).dataset.caScope = JSON.stringify(scope);
-      (el as HTMLElement).dataset.caOwner = ownerId;
+      el.dataset.caScope = JSON.stringify(scope);
+      el.dataset.caOwner = ownerId;
+      onTagged?.();
       return;
     }
     if (chats.length > 1) return;
   }
 }
 
-function textNodes(root: Element): Text[] {
-  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, { acceptNode(node) {
-    return node.parentElement?.closest(EXCLUDED) ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT;
+function textNodes(root: DomElement): DomNode[] {
+  const walker = doc().createTreeWalker(root, SHOW_TEXT, { acceptNode(node) {
+    return node.parentElement?.closest(EXCLUDED) ? FILTER_REJECT : FILTER_ACCEPT;
   } });
-  const result: Text[] = [];
-  for (let n; (n = walker.nextNode());) result.push(n as Text);
+  const result: DomNode[] = [];
+  for (let n; (n = walker.nextNode());) result.push(n);
   return result;
 }
-function textOf(root: Element): string { return textNodes(root).map(n => n.data).join(''); }
+function textOf(root: DomElement): string { return textNodes(root).map(n => n.data ?? '').join(''); }
 
 /**
  * Relaxed offset mapping: an endpoint inside excluded content (e.g. a KaTeX
  * span) clamps to the gap between the surrounding visible text instead of
  * failing the whole selection.
  */
-function pointOffset(root: Element, node: Node, offset: number): number | undefined {
+function pointOffset(root: DomElement, node: DomNode, offset: number): number | undefined {
   let total = 0;
   for (const current of textNodes(root)) {
-    const range = document.createRange(); range.selectNodeContents(current);
+    const range = doc().createRange(); range.selectNodeContents(current);
     let cmp: number;
     try { cmp = range.comparePoint(node, offset); } catch { return undefined; }
     if (cmp < 0) return total;
     if (cmp === 0) {
-      const prefix = document.createRange(); prefix.setStart(current, 0);
+      const prefix = doc().createRange(); prefix.setStart(current, 0);
       try { prefix.setEnd(node, offset); } catch { return undefined; }
       return total + prefix.toString().length;
     }
-    total += current.length;
+    total += current.data?.length ?? 0;
   }
   return total;
 }
-function rangeAt(root: Element, start: number, end: number): Range | undefined {
-  const range = document.createRange(); let offset = 0, started = false;
+function rangeAt(root: DomElement, start: number, end: number): DomRange | undefined {
+  const range = doc().createRange(); let offset = 0, started = false;
   for (const node of textNodes(root)) {
-    const next = offset + node.length;
+    const length = node.data?.length ?? 0, next = offset + length;
     if (!started && start >= offset && start < next) { range.setStart(node, start - offset); started = true; }
     if (started && end > offset && end <= next) { range.setEnd(node, end - offset); return range; }
     offset = next;
   }
 }
-function anchoredRange(root: Element, a: Anchor): Range | undefined {
+function anchoredRange(root: DomElement, a: Anchor): DomRange | undefined {
   const text = textOf(root);
   const matches = (start: number) => text.slice(start, start + a.quote.length) === a.quote &&
     text.slice(Math.max(0, start - a.prefix.length), start) === a.prefix && text.slice(start + a.quote.length, start + a.quote.length + a.suffix.length) === a.suffix;
@@ -86,8 +116,8 @@ function anchoredRange(root: Element, a: Anchor): Range | undefined {
   if (found.length === 1) return rangeAt(root, found[0], found[0] + a.quote.length);
 }
 /** Scope plus owning instance id read from the pane tag; untagged panes have no owner. */
-function taggedScope(el: Element): { scope: Scope; owner: string } | undefined {
-  const tagged = el.closest<HTMLElement>('[data-ca-scope]');
+function taggedScope(el: DomElement): { scope: Scope; owner: string } | undefined {
+  const tagged = el.closest<DomElement>('[data-ca-scope]');
   if (!tagged?.dataset.caScope) return undefined;
   try {
     const scope = JSON.parse(tagged.dataset.caScope) as Scope;
@@ -96,25 +126,26 @@ function taggedScope(el: Element): { scope: Scope; owner: string } | undefined {
   return undefined;
 }
 
-type SelectionAnchor = { anchor: Anchor; scope: Scope; owner: string; rect: DOMRect };
+type SelectionAnchor = { anchor: Anchor; scope: Scope; owner: string; rect: DomRectLike };
 function selection(): SelectionAnchor | undefined {
-  const selected = getSelection(); if (!selected || selected.isCollapsed || selected.rangeCount !== 1) return;
+  const selected = currentSelection(); if (!selected || selected.isCollapsed || selected.rangeCount !== 1) return;
   const r = selected.getRangeAt(0), startEl = r.startContainer.parentElement, endEl = r.endContainer.parentElement;
   if (!startEl || !endEl || startEl.closest(OWN)) return;
-  const message = startEl.closest<HTMLElement>('[data-message-id]');
+  const message = startEl.closest<DomElement>('[data-message-id]');
   if (!message || message !== endEl.closest('[data-message-id]')) return;
   const tagged = taggedScope(message); if (!tagged) return;
   const start = pointOffset(message, r.startContainer, r.startOffset), end = pointOffset(message, r.endContainer, r.endOffset);
   if (start === undefined || end === undefined || end <= start) return;
   const all = textOf(message), quote = all.slice(start, end); if (!quote.trim()) return;
   return { scope: tagged.scope, owner: tagged.owner, rect: r.getBoundingClientRect(), anchor: { messageId: message.dataset.messageId!,
-    rowId: message.closest<HTMLElement>('[data-history-row-id]')?.dataset.historyRowId ?? '', start, end, quote,
+    rowId: message.closest<DomElement>('[data-history-row-id]')?.dataset.historyRowId ?? '', start, end, quote,
     prefix: all.slice(Math.max(0, start - 32), start), suffix: all.slice(end, end + 32) } };
 }
 
 /** Desktop/browser selection annotations; native clients receive a no-op. */
 export function startWebAnnotations(runtime: PluginRuntime): () => void {
-  if (Platform.OS !== 'web' || typeof window === 'undefined' || typeof document === 'undefined') return () => {};
+  if (Platform.OS !== 'web' || !domGlobals.window || !domGlobals.document) return () => {};
+  const document = doc(), window = win();
   let disposed = false;
 
   const layer = document.createElement('div'); layer.dataset.caOwned = ''; layer.className = 'ca-layer';
@@ -138,19 +169,21 @@ export function startWebAnnotations(runtime: PluginRuntime): () => void {
   .ca-marker:focus-visible{outline:2px solid var(--ca-accent);outline-offset:2px}
   `;
   document.head.append(style); document.body.append(layer);
-  let popup: HTMLElement | undefined, toast: HTMLElement | undefined, toastTimer: ReturnType<typeof setTimeout> | undefined;
+  let popup: DomElement | undefined, toast: DomElement | undefined, toastTimer: ReturnType<typeof setTimeout> | undefined;
   /** The note whose editor popup is open; a remote push only closes it when this exact note was removed. */
   let editingNote: { scope: Scope; note: Annotation } | undefined;
   let frame = 0, marksSignature = '';
+  /** Whether the draft-gated DOM observation and scroll capture are connected. */
+  let observingDrafts = false;
 
-  function owned(tag: string, className: string): HTMLElement {
+  function owned(tag: string, className: string): DomElement {
     const el = document.createElement(tag); el.className = className; el.dataset.caOwned = ''; return el;
   }
-  function button(label: string, action: () => void, className = ''): HTMLButtonElement {
+  function button(label: string, action: () => void, className = ''): DomElement {
     const el = document.createElement('button'); el.type = 'button'; el.className = className; el.textContent = label;
     el.addEventListener('click', () => { try { action(); } catch (e) { notify(e); } }); return el;
   }
-  function annotationIcon(): SVGSVGElement {
+  function annotationIcon(): DomElement {
     const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
     for (const [key, value] of Object.entries({ viewBox: '0 0 24 24', width: '16', height: '16', fill: 'none', stroke: 'currentColor', 'stroke-width': '1.7', 'stroke-linecap': 'round', 'stroke-linejoin': 'round', 'aria-hidden': 'true', focusable: 'false' })) svg.setAttribute(key, value);
     const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
@@ -169,9 +202,9 @@ export function startWebAnnotations(runtime: PluginRuntime): () => void {
     if (composer) runtime.sync.push(composer, session.store, scope);
   }
   function closePopup(): void { popup?.remove(); popup = undefined; editingNote = undefined; }
-  function place(el: HTMLElement, rect: { left: number; bottom: number }): void {
-    el.style.left = `${Math.max(12, Math.min(rect.left, innerWidth - el.offsetWidth - 12))}px`;
-    el.style.top = `${Math.max(12, Math.min(rect.bottom + 8, innerHeight - el.offsetHeight - 12))}px`;
+  function place(el: DomElement, rect: { left: number; bottom: number }): void {
+    el.style.left = `${Math.max(12, Math.min(rect.left, window.innerWidth - el.offsetWidth - 12))}px`;
+    el.style.top = `${Math.max(12, Math.min(rect.bottom + 8, window.innerHeight - el.offsetHeight - 12))}px`;
   }
   function editor(scope: Scope, anchor: Anchor, rect: { left: number; bottom: number }, note?: Annotation): void {
     closePopup(); editingNote = note ? { scope, note } : undefined;
@@ -184,7 +217,7 @@ export function startWebAnnotations(runtime: PluginRuntime): () => void {
     const save = () => {
       const session = runtime.registry.get(scope);
       const work = note ? session.update(note.id, note.revision, input.value) : session.add(anchor, input.value);
-      void work.then(() => { push(scope); closePopup(); getSelection()?.removeAllRanges(); refresh(); }, e => { error.textContent = e instanceof Error ? e.message : String(e); });
+      void work.then(() => { push(scope); closePopup(); currentSelection()?.removeAllRanges(); refresh(); }, e => { error.textContent = e instanceof Error ? e.message : String(e); });
     };
     if (note) actions.append(button('删除', () => {
       const session = runtime.registry.get(scope);
@@ -194,8 +227,8 @@ export function startWebAnnotations(runtime: PluginRuntime): () => void {
     box.append(title, quote, input, actions, error); layer.append(box); place(box, rect); input.focus();
     input.addEventListener('keydown', e => { if (e.key === 'Enter' && (e.ctrlKey || e.metaKey) && !e.isComposing) { e.preventDefault(); save(); } });
   }
-  function contextMenu(e: MouseEvent): void {
-    if ((e.target as Element)?.closest(OWN)) return;
+  function contextMenu(e: DomEvent): void {
+    if (isDomElement(e.target) && e.target.closest(OWN)) return;
     const current = selection();
     // Only own selections: another host's pane (or an untagged one) must reach
     // its own instance / the host menu untouched — never intercept globally.
@@ -204,18 +237,18 @@ export function startWebAnnotations(runtime: PluginRuntime): () => void {
     const menu = popup = owned('div', 'ca-popup ca-menu'); menu.setAttribute('role', 'menu');
     const item = button('批注', () => editor(current.scope, current.anchor, current.rect)); item.setAttribute('role', 'menuitem');
     const copy = button('复制', () => { void copyText(current.anchor.quote).then(closePopup, notify); }); copy.setAttribute('role', 'menuitem');
-    menu.append(copy, item); layer.append(menu); place(menu, { left: e.clientX, bottom: e.clientY }); item.focus();
+    menu.append(copy, item); layer.append(menu); place(menu, { left: e.clientX ?? 0, bottom: e.clientY ?? 0 }); item.focus();
   }
-  function visibleRects(message: HTMLElement, range: Range): { left: number; top: number; right: number; bottom: number }[] {
-    let left = 0, top = 0, right = innerWidth, bottom = innerHeight;
-    for (let el: HTMLElement | null = message; el; el = el.parentElement) {
-      const css = getComputedStyle(el), rect = el.getBoundingClientRect();
+  function visibleRects(message: DomElement, range: DomRange): { left: number; top: number; right: number; bottom: number }[] {
+    let left = 0, top = 0, right = window.innerWidth, bottom = window.innerHeight;
+    for (let el: DomElement | null = message; el; el = el.parentElement) {
+      const css = cssOf(el), rect = el.getBoundingClientRect();
       if (/(auto|scroll|hidden|clip)/.test(css.overflowY)) { top = Math.max(top, rect.top); bottom = Math.min(bottom, rect.bottom); }
       if (/(auto|scroll|hidden|clip)/.test(css.overflowX)) { left = Math.max(left, rect.left); right = Math.min(right, rect.right); }
     }
     return Array.from(range.getClientRects()).map(r => ({ left: Math.max(left, r.left), top: Math.max(top, r.top), right: Math.min(right, r.right), bottom: Math.min(bottom, r.bottom) })).filter(r => r.right > r.left && r.bottom > r.top);
   }
-  type MarkPlan = { note: Annotation; message: HTMLElement; range: Range; rects: ReturnType<typeof visibleRects> };
+  type MarkPlan = { note: Annotation; message: DomElement; range: DomRange; rects: ReturnType<typeof visibleRects> };
   /** Anchors of the last pass, reused while their message keeps the same text. */
   let plans: MarkPlan[] = [];
   /**
@@ -225,19 +258,19 @@ export function startWebAnnotations(runtime: PluginRuntime): () => void {
    * positions are always measured again, so a message moved by surrounding
    * changes still gets correct highlights without the text walk.
    */
-  let touched: Set<HTMLElement> | null = null;
-  function touch(mutations: MutationRecord[]): void {
+  let touched: Set<DomElement> | null = null;
+  function touch(mutations: DomMutationRecord[]): void {
     if (!touched) return;
     for (const m of mutations) {
       // A re-inserted element keeps its identity but was unobservable while detached.
       for (const node of [...Array.from(m.addedNodes), ...Array.from(m.removedNodes)]) {
-        if (node instanceof Element) {
-          if (node.matches('[data-message-id]')) touched.add(node as HTMLElement);
-          for (const el of Array.from(node.querySelectorAll<HTMLElement>('[data-message-id]'))) touched.add(el);
+        if (isDomElement(node)) {
+          if (node.matches('[data-message-id]')) touched.add(node);
+          for (const el of Array.from(node.querySelectorAll<DomElement>('[data-message-id]'))) touched.add(el);
         }
       }
-      const target = m.target instanceof Element ? m.target : m.target.parentElement;
-      const message = target?.closest<HTMLElement>('[data-message-id]');
+      const target = isDomElement(m.target) ? m.target : m.target.parentElement;
+      const message = target?.closest<DomElement>('[data-message-id]');
       if (message) touched.add(message);
     }
   }
@@ -247,15 +280,15 @@ export function startWebAnnotations(runtime: PluginRuntime): () => void {
     const next: MarkPlan[] = [];
     // Only panes owned by this instance: never draw into (or clear) another
     // host's selection surface.
-    for (const pane of Array.from(document.querySelectorAll<HTMLElement>('[data-ca-scope]'))) {
+    for (const pane of Array.from(document.querySelectorAll<DomElement>('[data-ca-scope]'))) {
       if (pane.dataset.caOwner !== runtime.instanceId) continue;
       const tagged = taggedScope(pane); if (!tagged) continue;
       const scope = tagged.scope, notes = runtime.registry.get(scope).store.drafts(scope);
       if (!notes.length) continue;
-      const messages = pane.querySelectorAll<HTMLElement>('[data-message-id]');
+      const messages = pane.querySelectorAll<DomElement>('[data-message-id]');
       for (const note of notes) {
         const candidates = Array.from(messages).filter(el => el.dataset.messageId === note.anchor.messageId &&
-          (!note.anchor.rowId || el.closest<HTMLElement>('[data-history-row-id]')?.dataset.historyRowId === note.anchor.rowId));
+          (!note.anchor.rowId || el.closest<DomElement>('[data-history-row-id]')?.dataset.historyRowId === note.anchor.rowId));
         if (candidates.length !== 1) continue;
         const message = candidates[0];
         const kept = affected && !affected.has(message) ? previous.get(note.id) : undefined;
@@ -278,15 +311,15 @@ export function startWebAnnotations(runtime: PluginRuntime): () => void {
       const last = rects.at(-1)!;
       const marker = button('', () => editor(note, note.anchor, { left: last.left, bottom: last.bottom }, note), 'ca-marker'); marker.append(annotationIcon());
       marker.dataset.caMarker = note.id; marker.setAttribute('aria-label', `打开批注：${note.question}`); marker.title = note.question;
-      let x = Math.min(innerWidth - 28, last.right + 4), y = last.top;
+      let x = Math.min(window.innerWidth - 28, last.right + 4), y = last.top;
       while (placed.some(p => Math.abs(x - p.x) < 28 && Math.abs(y - p.y) < 26)) {
-        if (x + 56 < innerWidth) x += 28; else y += 26;
+        if (x + 56 < window.innerWidth) x += 28; else y += 26;
       }
       placed.push({ x, y }); marker.style.left = `${x}px`; marker.style.top = `${y}px`; marks.append(marker);
     }
   }
   function refresh(): void { if (!disposed) renderMarks(); }
-  function schedule(): void { if (!frame && !disposed) frame = requestAnimationFrame(() => { frame = 0; refresh(); }); }
+  function schedule(): void { if (!frame && !disposed) frame = nextFrame(() => { frame = 0; refresh(); }); }
   /** Drafts changed locally or through a host push: rebuild every anchor on the
    * next frame. A remote push never closes a popup the user may be editing;
    * only the remote removal of the very note being edited closes its editor
@@ -298,37 +331,78 @@ export function startWebAnnotations(runtime: PluginRuntime): () => void {
       const store = runtime.registry.get(editing.scope).store;
       if (!store.drafts(editing.scope).some(note => note.id === editing.note.id)) closePopup();
     }
-    touched = null; schedule();
+    touched = null; syncDraftListeners(); schedule();
   }
-  function outside(e: PointerEvent): void { if (popup && e.target instanceof Node && !popup.contains(e.target)) closePopup(); }
-  function escape(e: KeyboardEvent): void { if (e.key === 'Escape' && popup) { e.stopPropagation(); closePopup(); } }
-  const observer = new MutationObserver(mutations => {
-    if (mutations.every(m => m.target instanceof Element && m.target.closest(OWN))) return;
+  function outside(e: DomEvent): void { if (popup && isDomNode(e.target) && !popup.contains(e.target)) closePopup(); }
+  function escape(e: DomEvent): void { if (e.key === 'Escape' && popup) { e.stopPropagation(); closePopup(); } }
+  const observer = new (domGlobals.MutationObserver!)(mutations => {
+    if (mutations.every(m => isDomElement(m.target) && m.target.closest(OWN))) return;
     touch(mutations);
     schedule();
   });
   // characterData: a text node rewritten in place (instead of nodes being added or removed)
   // changes the text of its message. `touch` attributes such a mutation to the message of the
   // text node's parent, so only that message is anchored again.
-  observer.observe(document.body, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ['data-ca-scope', 'data-ca-owner'] });
+  const observerOptions = { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ['data-ca-scope', 'data-ca-owner'] };
+  /** True while a pane owned by this instance holds at least one draft. */
+  function hasActiveDrafts(): boolean {
+    for (const pane of Array.from(document.querySelectorAll<DomElement>('[data-ca-scope]'))) {
+      if (pane.dataset.caOwner !== runtime.instanceId) continue;
+      const tagged = taggedScope(pane); if (!tagged) continue;
+      if (runtime.registry.get(tagged.scope).store.drafts(tagged.scope).length > 0) return true;
+    }
+    return false;
+  }
+  /**
+   * DOM observation and scroll capture only matter while a highlight exists.
+   * With zero drafts both are disconnected, so an idle plugin adds no observer
+   * callbacks and no scroll work; draft pushes and pane tagging start them.
+   */
+  function syncDraftListeners(): void {
+    if (disposed) return;
+    const active = hasActiveDrafts();
+    if (active === observingDrafts) return;
+    observingDrafts = active;
+    if (active) {
+      observer.observe(document.body, observerOptions);
+      document.addEventListener('scroll', schedule, true);
+    } else {
+      observer.disconnect();
+      document.removeEventListener('scroll', schedule, true);
+    }
+  }
+  function paneTagged(): void { touched = null; syncDraftListeners(); schedule(); }
+  runtime.onPaneTagged = paneTagged;
+  /**
+   * Keyboard path for the same action the context menu offers: annotate the
+   * current selection without relying on the overridden native context menu.
+   */
+  function annotateSelection(): boolean {
+    const current = selection();
+    if (!current || current.owner !== runtime.instanceId) return false;
+    editor(current.scope, current.anchor, current.rect);
+    return true;
+  }
+  runtime.annotateSelection = annotateSelection;
   const unsubscribe = runtime.registry.subscribe(rescheduleAll);
   document.addEventListener('contextmenu', contextMenu, true);
   document.addEventListener('keydown', escape, true);
   document.addEventListener('pointerdown', outside, true);
-  document.addEventListener('scroll', schedule, true);
   window.addEventListener('resize', schedule);
-  refresh();
+  refresh(); syncDraftListeners();
   return () => {
     if (disposed) return; disposed = true;
     observer.disconnect(); unsubscribe();
-    if (toastTimer) clearTimeout(toastTimer); cancelAnimationFrame(frame);
+    if (runtime.onPaneTagged === paneTagged) delete runtime.onPaneTagged;
+    if (runtime.annotateSelection === annotateSelection) delete runtime.annotateSelection;
+    if (toastTimer) clearTimeout(toastTimer); cancelFrame(frame);
     document.removeEventListener('contextmenu', contextMenu, true);
     document.removeEventListener('keydown', escape, true);
     document.removeEventListener('pointerdown', outside, true);
     document.removeEventListener('scroll', schedule, true);
     window.removeEventListener('resize', schedule);
     // Only untag this instance's panes; other hosts keep their own tags.
-    for (const el of Array.from(document.querySelectorAll<HTMLElement>('[data-ca-scope]'))) {
+    for (const el of Array.from(document.querySelectorAll<DomElement>('[data-ca-scope]'))) {
       if (el.dataset.caOwner !== runtime.instanceId) continue;
       delete el.dataset.caScope; delete el.dataset.caOwner;
     }

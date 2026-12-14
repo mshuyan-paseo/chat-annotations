@@ -35,6 +35,19 @@ export default function contribute(client: PluginClientContext) {
   ];
   if (Platform.OS !== 'web') removers.push(registerNativeSurfaces(client, runtime));
   const stopWeb = startWebAnnotations(runtime);
+  if (Platform.OS === 'web') {
+    // Desktop/browser: the same annotation flow as the context menu, reachable
+    // from Settings → Shortcuts and the Command Center without touching the host
+    // context menu.
+    removers.push(client.addAction({
+      id: 'annotate-selection',
+      title: '批注选中的聊天文字',
+      icon: 'MessageSquarePlus',
+      context: 'global',
+      run: () => { runtime.annotateSelection?.(); },
+    }));
+    removers.push(client.addKeybinding({ action: 'annotate-selection', combo: 'Mod+Shift+A' }));
+  }
   return () => {
     stopWeb();
     for (const remove of removers) remove();

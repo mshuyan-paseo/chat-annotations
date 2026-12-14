@@ -33,6 +33,8 @@ function connect(storage: MobileStorage, hooks: {
   delayResponse?: (request: MobileRequest) => Promise<void>;
   capture?: (onEvent: (snapshot: MobileStateSnapshot) => void) => void;
   onSubscribe?: () => void;
+  onUnsubscribe?: () => void;
+  idleLeaseMs?: number;
 } = {}) {
   const call: StateCall = async request => {
     hooks.onCall?.(request);
@@ -45,9 +47,9 @@ function connect(storage: MobileStorage, hooks: {
     hooks.capture?.(onEvent);
     const watch = storage.watch(target, onEvent);
     watch.ready.catch(() => { /* load()'s read RPC surfaces a corrupt draft */ });
-    return () => watch.unsubscribe();
+    return () => { hooks.onUnsubscribe?.(); watch.unsubscribe(); };
   };
-  return new SessionRegistry(call, subscribe);
+  return new SessionRegistry(call, subscribe, hooks.idleLeaseMs !== undefined ? { idleLeaseMs: hooks.idleLeaseMs } : {});
 }
 
 /** Faithful synchronous double of the official composer attachment semantics. */
@@ -274,4 +276,63 @@ test('cross-end AttachmentSync: PC × removal clears the host drafts and the pho
   assert.equal(phoneComposer.count(), 0);
   assert.equal(pcComposer.count(), 0);
   pc.dispose(); phone.dispose();
+}));
+
+test('retain/release keeps one host subscription per scope and disposes an idle session', async () => withFolder(async folder => {
+  const storage = new MobileStorage(folder);
+  let subscribes = 0, unsubscribes = 0;
+  const registry = connect(storage, {
+    idleLeaseMs: 25,
+    onSubscribe: () => { subscribes++; },
+    onUnsubscribe: () => { unsubscribes++; },
+  });
+  const session = registry.get(scope);
+  const releaseA = session.retain();
+  const releaseB = session.retain();
+  await session.load();
+  await flush();
+  assert.equal(subscribes, 1, 'two owners share the one subscription');
+  releaseA();
+  releaseA(); // idempotent: a double release never over-decrements
+  await new Promise(resolve => setTimeout(resolve, 60));
+  assert.equal(unsubscribes, 0, 'the second owner keeps the session alive past the lease');
+  releaseB();
+  await new Promise(resolve => setTimeout(resolve, 60));
+  assert.equal(unsubscribes, 1, 'the last release frees the host subscription');
+  assert.deepEqual(registry.knownScopes(), [], 'the idle session leaves the registry');
+}));
+
+test('an idle session with unsent drafts keeps mirroring until they clear', async () => withFolder(async folder => {
+  const storage = new MobileStorage(folder);
+  let unsubscribes = 0;
+  const registry = connect(storage, { idleLeaseMs: 25, onUnsubscribe: () => { unsubscribes++; } });
+  const session = registry.get(scope);
+  await session.load();
+  await session.add(anchor, '还没发送的草稿');
+  await new Promise(resolve => setTimeout(resolve, 60));
+  assert.equal(unsubscribes, 0, 'drafts keep the session alive so later pushes still arrive');
+  assert.deepEqual(registry.knownScopes(), [scope]);
+  await session.clear();
+  await new Promise(resolve => setTimeout(resolve, 60));
+  assert.equal(unsubscribes, 1, 'clearing the drafts lets the idle lease release the subscription');
+  assert.deepEqual(registry.knownScopes(), []);
+}));
+
+test('a retained session ignores the idle lease and a fresh get recreates it after disposal', async () => withFolder(async folder => {
+  const storage = new MobileStorage(folder);
+  let subscribes = 0;
+  const registry = connect(storage, { idleLeaseMs: 20, onSubscribe: () => { subscribes++; } });
+  const session = registry.get(scope);
+  const release = session.retain();
+  await session.load();
+  await new Promise(resolve => setTimeout(resolve, 60));
+  assert.equal(registry.get(scope), session, 'a referenced session is never disposed');
+  assert.equal(subscribes, 1);
+  release();
+  await new Promise(resolve => setTimeout(resolve, 60));
+  const recreated = registry.get(scope);
+  assert.notEqual(recreated, session, 'after disposal a new session is created on demand');
+  await recreated.load();
+  assert.equal(subscribes, 2, 'the recreated session establishes its own subscription');
+  registry.dispose();
 }));

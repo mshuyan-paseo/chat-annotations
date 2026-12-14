@@ -106,6 +106,7 @@ export function composerFor(agentId) {
 }
 export const useComposers = selector => { useRevision(); return [composerFor(selector.agentId ?? 'a1')]; };
 export const useAgent = (id, selector) => selector({ workspaceId: 'w1' });
+export const useAgents = () => [{ kind: 'agent', key: '["s1","a1"]', hostId: 's1', id: 'a1' }];
 
 // ---- mobile storage RPC + watch double ----
 const EMPTY_RAW = JSON.stringify({ version: 2, notes: [], batchIds: {}, attachmentRevisions: {} });
@@ -343,8 +344,12 @@ try {
     await page.getByRole('textbox', { name: '手动批注引用内容' }).fill('手动粘贴的引用');
     await page.getByRole('button', { name: '选择会话 a1' }).click();
     await page.getByRole('button', { name: '添加手动批注' }).click();
+    // The quote is kept until the edit is actually saved: opening the editor
+    // must not clear the input (the host previously saw it emptied with no dialog).
+    assert.equal(await page.getByRole('textbox', { name: '手动批注引用内容' }).inputValue(), '手动粘贴的引用');
     await page.getByRole('textbox', { name: '批注问题' }).fill('手动引用的问题');
     await page.getByRole('button', { name: '保存批注' }).click();
+    await page.waitForFunction(() => document.querySelector('[aria-label="手动批注引用内容"]').value === '');
     await pillOf(page).waitFor({ state: 'visible' });
     const items = await page.evaluate(() => window.nativeAttachmentItems());
     assert.ok(items[0].text.includes('手动粘贴的引用'));

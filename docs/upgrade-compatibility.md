@@ -31,7 +31,7 @@ re-synced on plugin component renders only (no polling); a host-side prop
 reset that does not re-render the plugin row can temporarily hide the menu
 item until the next render.
 
-The manifest requires Paseo `>=0.21.3`, the release whose attachment and
+The manifest requires Paseo `>=0.21.2`, the release whose attachment and
 subscription contracts were verified against the installed client and daemon:
 
 - Running sessions accept an empty prompt when attachments are present; the
