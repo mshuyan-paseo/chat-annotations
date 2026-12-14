@@ -16,7 +16,9 @@ export class MobileStorage {
   /** Monotonic per-scope change counter; only an actual, persisted change advances it. */
   private seq = new Map<string, number>();
   private watchers = new Map<string, Set<(snapshot: MobileStateSnapshot) => void>>();
-  constructor(folder = join(process.env.PASEO_HOME ?? join(homedir(), '.paseo'), 'plugin-data', 'chat-annotations-mobile')) { this.folder = folder; }
+  /** Atomic-replace seam: defaults to fs rename; tests may inject a failing rename. */
+  private renameFile: typeof rename;
+  constructor(folder = join(process.env.PASEO_HOME ?? join(homedir(), '.paseo'), 'plugin-data', 'chat-annotations-mobile'), fsOps: { rename?: typeof rename } = {}) { this.folder = folder; this.renameFile = fsOps.rename ?? rename; }
   action(request: MobileRequest): Promise<MobileStateSnapshot> {
     const work = () => this.run(request);
     const result = this.queue.then(work, work); this.queue = result.catch(() => {}); return result;
@@ -75,7 +77,7 @@ export class MobileStorage {
     if (raw !== previous) {
       await mkdir(this.folder, { recursive: true });
       const temporary = `${file}.${randomUUID()}.tmp`;
-      try { await writeFile(temporary, raw!, 'utf8'); await rename(temporary, file); }
+      try { await writeFile(temporary, raw!, 'utf8'); await this.renameFile(temporary, file); }
       catch (error) { await unlink(temporary).catch(() => {}); throw error; }
       // Only a persisted change advances seq and notifies the scope's watchers.
       const seq = (this.seq.get(id) ?? 0) + 1;

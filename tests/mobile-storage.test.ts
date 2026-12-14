@@ -231,21 +231,25 @@ test('watchers are per scope: parallel watchers all fire, other scopes stay sile
   watchA.unsubscribe(); watchB.unsubscribe(); watchC.unsubscribe();
 }));
 test('a failed disk write neither advances seq nor notifies watchers', async () => withFolder(async folder => {
-  const store = new MobileStorage(folder);
+  // Inject a failing atomic rename into a real, writable directory. The previous
+  // "regular file as the storage folder" trick was platform-dependent: POSIX
+  // readIfExists throws ENOTDIR before the write path, Windows returns ENOENT.
+  // With the seam, ready resolves through a real successful read (empty state)
+  // and only the atomic replace fails, identically on every platform.
+  const injected = Object.assign(new Error('injected rename failure'), { code: 'EIO' });
+  const store = new MobileStorage(folder, { rename: async () => { throw injected; } });
   const events: MobileStateSnapshot[] = [];
   const watch = store.watch(scope, snapshot => { events.push(snapshot); });
   await watch.ready;
-  // Turn the storage folder into a regular file so the atomic write cannot land.
-  const blocked = join(folder, 'blocked');
-  await writeFile(blocked, 'not a directory', 'utf8');
-  const blockedStore = new MobileStorage(blocked);
-  const blockedEvents: MobileStateSnapshot[] = [];
-  const blockedWatch = blockedStore.watch(scope, snapshot => { blockedEvents.push(snapshot); });
-  await blockedWatch.ready;
-  await assert.rejects(blockedStore.action({ op: 'add', scope, anchor, question: '写不进去' }));
-  assert.equal(blockedEvents.length, 1, 'only the initial snapshot; the failed write pushes nothing');
-  assert.equal((await blockedStore.action({ op: 'read', scope })).seq, 0, 'the failed write never advanced seq');
-  watch.unsubscribe(); blockedWatch.unsubscribe();
+  await assert.rejects(
+    store.action({ op: 'add', scope, anchor, question: '写不进去' }),
+    (error: Error) => error === injected,
+  );
+  const leftovers = (await readdir(folder)).filter(name => name.endsWith('.tmp'));
+  assert.deepEqual(leftovers, [], 'the failed write cleans up its .tmp file');
+  assert.equal(events.length, 1, 'only the initial snapshot; the failed write pushes nothing');
+  assert.equal((await store.action({ op: 'read', scope })).seq, 0, 'the failed write never advanced seq');
+  watch.unsubscribe();
 }));
 test('watch on a corrupt draft rejects ready instead of delivering a broken snapshot', async () => withFolder(async folder => {
   await writeFile(join(folder, `${key}.v2.json`), '{broken', 'utf8');
