@@ -59,7 +59,12 @@ function HostBPanel() {
 function App() {
   const [agent, setAgent] = useState('a1');
   const [hostB, setHostB] = useState(false);
+  const [panelOpen, setPanelOpen] = useState(true);
   controls.switchAgent = setAgent;
+  // Closing the whole agent tab (not switching to another one) is the path that
+  // used to leave the selection layer observing the document for a draft whose
+  // pane no longer exists.
+  controls.closePanel = () => setPanelOpen(false);
   controls.mountHostB = () => {
     if (controls.hostBMounted) return;
     controls.hostBMounted = true;
@@ -67,7 +72,7 @@ function App() {
     setHostB(true);
   };
   return <>
-    <AgentPanel key={agent} agentId={agent} />
+    {panelOpen && <AgentPanel key={agent} agentId={agent} />}
     {hostB && <HostBPanel />}
   </>;
 }

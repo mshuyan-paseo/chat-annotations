@@ -27,8 +27,17 @@ export interface AnnotationSession {
 }
 
 export type StateCall = (request: MobileRequest) => Promise<MobileStateSnapshot>;
-/** Structural port of `client.subscribe`: calling the returned handle ends the subscription. */
-export type StateSubscribe = (scope: Scope, onEvent: (snapshot: MobileStateSnapshot) => void) => () => void;
+/**
+ * Structural port of `client.subscribe`: calling the returned handle ends the
+ * subscription. `onClosed` runs when the daemon closes it (plugin stopped,
+ * handler failed, event rejected) so the session can drop the dead handle and
+ * let a later `load()` rebuild the subscription.
+ */
+export type StateSubscribe = (
+  scope: Scope,
+  onEvent: (snapshot: MobileStateSnapshot) => void,
+  onClosed?: (error?: Error) => void,
+) => () => void;
 
 const emptyRaw = JSON.stringify({ version: 2, notes: [], batchIds: {}, attachmentRevisions: {} });
 function readOnlyStore(raw: string): AnnotationStore {
@@ -144,7 +153,25 @@ class HostSession implements AnnotationSession {
   /** Idempotent: one host subscription per session, established at load(). */
   private ensureSubscription(): void {
     if (this.disposed || this.unsubscribe) return;
-    this.unsubscribe = this.subscribeState(this.scope, snapshot => { this.applySnapshot(snapshot); });
+    let handle: (() => void) | undefined;
+    let closed = false;
+    handle = this.subscribeState(
+      this.scope,
+      snapshot => { this.applySnapshot(snapshot); },
+      error => {
+        closed = true;
+        if (this.disposed) return;
+        // Keep the handle only while it still belongs to this subscription: a
+        // close racing a dispose/replace must not clear the newer one.
+        if (this.unsubscribe === handle) this.unsubscribe = undefined;
+        // The next load() must be able to rebuild the subscription. Surface the
+        // reason instead of leaving the panel silently frozen on the last frame.
+        if (error) { this.error = error.message; this.emit(); }
+      },
+    );
+    // A subscription that closed while it was being established is already
+    // gone: keep `unsubscribe` empty so the next load() rebuilds it.
+    if (!closed) this.unsubscribe = handle;
   }
   private request(request: MobileRequest): Promise<void> {
     if (scopeKey(request.scope) !== scopeKey(this.scope)) return Promise.reject(new Error('批注不属于当前会话。'));

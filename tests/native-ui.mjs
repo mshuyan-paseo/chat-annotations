@@ -105,8 +105,29 @@ export function composerFor(agentId) {
   };
 }
 export const useComposers = selector => { useRevision(); return [composerFor(selector.agentId ?? 'a1')]; };
-export const useAgent = (id, selector) => selector({ workspaceId: 'w1' });
-export const useAgents = () => [{ kind: 'agent', key: '["s1","a1"]', hostId: 's1', id: 'a1' }];
+// A realistic multi-host / multi-session catalogue: the manual screen must pick
+// only this host's live foreground conversations, never another host's agent or
+// a background helper session.
+const nativeAgents = [
+  { hostId: 's1', id: 'a1', workspaceId: 'w1', status: 'running', background: false, lastActivityAt: 20 },
+  { hostId: 's1', id: 'a3', workspaceId: 'w1', status: 'running', background: false, lastActivityAt: 10 },
+  { hostId: 's1', id: 'bg1', workspaceId: 'w1', status: 'running', background: true, lastActivityAt: 30 },
+  { hostId: 's1', id: 'closed1', workspaceId: 'w1', status: 'closed', background: false, lastActivityAt: 40 },
+  { hostId: 's2', id: 'a2', workspaceId: 'w2', status: 'running', background: false, lastActivityAt: 50 },
+];
+const agentRef = agent => ({ kind: 'agent', key: '["' + agent.hostId + '","' + agent.id + '"]', hostId: agent.hostId, id: agent.id });
+export function useAgents(query = {}) {
+  useRevision();
+  let list = query.hosts ? nativeAgents.filter(agent => query.hosts.includes(agent.hostId)) : nativeAgents.slice();
+  if (query.where) list = list.filter(query.where);
+  if (typeof query.orderBy === 'string') list = [...list].sort((left, right) => left[query.orderBy] - right[query.orderBy]);
+  return list.map(agentRef);
+}
+export const useAgent = (reference, selector) => {
+  const id = typeof reference === 'string' ? reference : reference.id;
+  const agent = nativeAgents.find(candidate => candidate.id === id) ?? { workspaceId: 'w1' };
+  return selector ? selector(agent) : agent;
+};
 
 // ---- mobile storage RPC + watch double ----
 const EMPTY_RAW = JSON.stringify({ version: 2, notes: [], batchIds: {}, attachmentRevisions: {} });
@@ -339,6 +360,15 @@ try {
     await page.evaluate(() => window.nativeRemoteOp({ op: 'clear', scope: { serverId: 's1', workspaceId: 'w1', agentId: 'a1' } }));
     await pillOf(page).waitFor({ state: 'hidden' });
     assert.equal(await page.evaluate(() => window.nativeAttachmentCount()), 0);
+  });
+  await check('manual entry lists only this host\'s live foreground agents', async () => {
+    const labels = await page.getByRole('button', { name: /^选择会话 / }).evaluateAll(nodes => nodes.map(node => node.getAttribute('aria-label')));
+    // Newest activity first (orderBy lastActivityAt, then the 0.21.2-compatible reverse):
+    // a2/bg1/closed1 must never appear.
+    assert.deepEqual(labels, ['选择会话 a1', '选择会话 a3']);
+    assert.equal(await page.getByRole('button', { name: '选择会话 a2' }).count(), 0, 'another host\'s agent is never offered');
+    assert.equal(await page.getByRole('button', { name: '选择会话 bg1' }).count(), 0, 'background helper sessions are never offered');
+    assert.equal(await page.getByRole('button', { name: '选择会话 closed1' }).count(), 0, 'closed sessions are never offered');
   });
   await check('manual fallback screen creates an annotation without any selection', async () => {
     await page.getByRole('textbox', { name: '手动批注引用内容' }).fill('手动粘贴的引用');

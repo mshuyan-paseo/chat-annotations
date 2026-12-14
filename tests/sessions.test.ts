@@ -32,6 +32,7 @@ function connect(storage: MobileStorage, hooks: {
   onCall?: (request: MobileRequest) => void;
   delayResponse?: (request: MobileRequest) => Promise<void>;
   capture?: (onEvent: (snapshot: MobileStateSnapshot) => void) => void;
+  captureClosed?: (onClosed: (error?: Error) => void) => void;
   onSubscribe?: () => void;
   onUnsubscribe?: () => void;
   idleLeaseMs?: number;
@@ -42,9 +43,10 @@ function connect(storage: MobileStorage, hooks: {
     await hooks.delayResponse?.(request);
     return snapshot;
   };
-  const subscribe: StateSubscribe = (target, onEvent) => {
+  const subscribe: StateSubscribe = (target, onEvent, onClosed) => {
     hooks.onSubscribe?.();
     hooks.capture?.(onEvent);
+    hooks.captureClosed?.(error => onClosed?.(error));
     const watch = storage.watch(target, onEvent);
     watch.ready.catch(() => { /* load()'s read RPC surfaces a corrupt draft */ });
     return () => { hooks.onUnsubscribe?.(); watch.unsubscribe(); };
@@ -202,6 +204,32 @@ test('dispose releases the subscription: later remote writes never emit', async 
   assert.equal(pcSession.revision, revision);
   assert.deepEqual(pcSession.store.drafts(scope), [], 'the disposed mirror is frozen');
   phone.dispose();
+}));
+
+test('a daemon-closed subscription is rebuilt by the next load() and keeps mirroring', async () => withFolder(async folder => {
+  const storage = new MobileStorage(folder);
+  let subscribes = 0;
+  let close: ((error?: Error) => void) | undefined;
+  const pc = connect(storage, {
+    onSubscribe: () => { subscribes++; },
+    captureClosed: onClosed => { close = onClosed; },
+  });
+  const phone = connect(storage);
+  const pcSession = pc.get(scope), phoneSession = phone.get(scope);
+  await pcSession.load(); await phoneSession.load();
+  assert.equal(subscribes, 1);
+
+  close!(new Error('宿主关闭了订阅'));
+  assert.equal(pcSession.error, '宿主关闭了订阅', 'the close reason is surfaced once');
+  // load() must really recreate the subscription, not return the dead handle.
+  await pcSession.load();
+  assert.equal(subscribes, 2, 'the next load() rebuilds the closed subscription');
+  await flush();
+  await phoneSession.add(anchor, '重连后的草稿');
+  await flush();
+  assert.equal(pcSession.store.drafts(scope).length, 1, 'the rebuilt subscription receives pushes again');
+  assert.equal(pcSession.error, '', 'a fresh snapshot clears the close reason');
+  pc.dispose(); phone.dispose();
 }));
 
 test('scopes stay isolated across hosts and agents', async () => withFolder(async folder => {

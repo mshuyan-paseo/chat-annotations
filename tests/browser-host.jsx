@@ -9,6 +9,10 @@ export const controls = window.fixture = {
   composers: new Map(), // `${hostId}:${agentId}` -> { attachments (published), pending, publishTimer }
   listeners: new Set(),
   revision: 0,
+  // Instrumentation for the "keystrokes must not re-run the sync" regression:
+  // every scan of a composer's attachment list (reconcile/push) is counted.
+  attachmentScans: 0,
+  storageOps: [],
 };
 window.__toastErrors = [];
 window.__copied = null;
@@ -41,7 +45,19 @@ export function composerFor(agentId, hostId = 's1') {
   const state = composerState(agentId, hostId);
   // Frozen immutable snapshot of the current rendered frame — NOT a live getter
   // into the newest state, so stale-frame races surface exactly like production.
-  const attachments = state.attachments.filter(isPlugin).map(a => ({ sourceId: a.sourceId, item: a.item }));
+  // The array identity is stable until the host publishes a new attachment set,
+  // while the wrapper object itself is fresh per call (like the real hook).
+  if (state.publishedSource !== state.attachments) {
+    state.publishedSource = state.attachments;
+    const rows = state.attachments.filter(isPlugin).map(a => ({ sourceId: a.sourceId, item: a.item }));
+    state.publishedSnapshot = new Proxy(rows, {
+      get(target, property, receiver) {
+        if (property === 'filter') controls.attachmentScans++;
+        return Reflect.get(target, property, receiver);
+      },
+    });
+  }
+  const attachments = state.publishedSnapshot;
   return {
     context: 'agent',
     prompt: '',
@@ -131,6 +147,12 @@ function serverFor(hostId) {
 }
 function snapshotOf(server, id) { return { raw: server.raws.get(id) ?? EMPTY_RAW, epoch: server.epoch, seq: server.seqs.get(id) ?? 0 }; }
 async function runOp(server, hostId, request) {
+  controls.storageOps.push({ hostId, op: request.op });
+  if (server.delayOp === request.op) {
+    const wait = server.delayMs ?? 0;
+    server.delayOp = undefined; server.delayMs = 0;
+    await new Promise(resolve => setTimeout(resolve, wait));
+  }
   const id = scopeKey(request.scope);
   let raw = server.raws.get(id) ?? null;
   const previous = raw;
@@ -193,6 +215,11 @@ function hostSubscribe(hostId, contract, input, onEvent) {
 controls.serverSnapshot = (agentId, hostId = 's1') => snapshotOf(serverFor(hostId), scopeKey({ serverId: hostId, workspaceId: 'w1', agentId }));
 controls.serverNotes = (agentId, hostId = 's1') => JSON.parse(controls.serverSnapshot(agentId, hostId).raw).notes;
 controls.failNextStorageWrite = (hostId = 's1', message) => { serverFor(hostId).failure = message; };
+/** Hold the next storage operation of `op` for `ms`, so a save/delete stays in flight. */
+controls.delayNextStorageWrite = (op = 'add', ms = 400, hostId = 's1') => {
+  const server = serverFor(hostId);
+  server.delayOp = op; server.delayMs = ms;
+};
 
 // ---- host doubles: per-host registrations + pill rendering ----
 const registrations = new Map(); // hostId -> { pillItems, attachmentSources }

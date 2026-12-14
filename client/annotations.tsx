@@ -35,6 +35,12 @@ export function createAnnotationPillItem(runtime: PluginRuntime) {
     const revision = useSessionRevision(session);
     const composers = useComposers({ agentId: props.agentId });
     const composer = composers[0];
+    // The host may hand back a fresh composer wrapper on every render (e.g. a
+    // keystroke in the composer). The sync only needs the newest one when the
+    // attachment snapshot or the drafts changed, so keep it in a ref instead of
+    // re-running the effect for every render and keystroke.
+    const composerRef = useRef(composer);
+    composerRef.current = composer;
     const toast = useToast();
     const paneRef = useRef<any>(null);
     // Hold the host subscription while this agent tab is mounted; the idle
@@ -42,16 +48,21 @@ export function createAnnotationPillItem(runtime: PluginRuntime) {
     useEffect(() => session.retain(), [session]);
     useEffect(() => { void session.load().catch(() => { /* surfaced through session.error */ }); }, [session]);
     useEffect(() => {
-      if (!composer || !session.ready) return;
+      const current = composerRef.current;
+      if (!current || !session.ready) return;
       try {
-        const result = runtime.sync.reconcile(composer, session.store, scope);
+        const result = runtime.sync.reconcile(current, session.store, scope);
         if (result === 'cleared-drafts') void session.clear().catch(error => toast.error(error instanceof Error ? error.message : String(error)));
       }
       catch (error) { toast.error(error instanceof Error ? error.message : String(error)); }
       // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, [composer, composer?.attachments, revision, session.ready]);
+    }, [composer?.attachments, revision, session.ready, Boolean(composer)]);
     useLayoutEffect(() => {
-      if (Platform.OS === 'web') tagComposerPane(paneRef.current, scope, runtime.instanceId, runtime.onPaneTagged);
+      if (Platform.OS !== 'web') return;
+      // The pane may outlive this pill (a hidden tab, a remount): remove only
+      // this instance's tag on unmount so a draft cannot keep the DOM-wide
+      // observer and scroll capture alive after the tab is gone.
+      return tagComposerPane(paneRef.current, scope, runtime.instanceId, runtime.onPaneTagged);
       // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [props.host.id, props.workspaceId, props.agentId, runtime.instanceId]);
     const drafts = session.store.drafts(scope);

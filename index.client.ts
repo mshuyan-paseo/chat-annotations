@@ -19,7 +19,16 @@ export default function contribute(client: PluginClientContext) {
   // RPC, and receives remote changes through the same host subscription.
   const registry = new SessionRegistry(
     request => client.rpc(mobileStateRpc, request),
-    (scope, onEvent) => client.subscribe(annotationsStateSubscription, { scope }, onEvent),
+    (scope, onEvent, onClosed) => {
+      const handle = client.subscribe(annotationsStateSubscription, { scope }, onEvent, {
+        onClosed: closed => onClosed?.(closed.error),
+      });
+      // A corrupt draft or a schema-rejected acknowledgement rejects `ready`;
+      // the read RPC surfaces the same failure, so this only prevents an
+      // unhandled rejection when the subscription itself is refused.
+      handle.ready.catch(() => { /* surfaced through session.error / load() */ });
+      return handle;
+    },
   );
   const runtime: PluginRuntime = { instanceId, client, registry, sync, editor };
   const removers = [

@@ -88,7 +88,7 @@ export function registerNativeSurfaces(client: PluginClientContext, runtime: Plu
    * pick a session that has never been opened on this device. The quote is only
    * cleared after the editor saves; cancelling keeps it for another attempt.
    */
-  function ManualScreen({ theme }: PluginScreenProps) {
+  function ManualScreen({ host, theme }: PluginScreenProps) {
     const [quote, setQuote] = React.useState('');
     const [picked, setPicked] = React.useState<Scope | undefined>();
     const [manualEditing, setManualEditing] = React.useState(false);
@@ -100,8 +100,16 @@ export function registerNativeSurfaces(client: PluginClientContext, runtime: Plu
     // Leaving the screen must not strand a manual editor: it would stay open
     // with no surface rendering it.
     useEffect(() => () => { if (editor.getEditing()?.owner === MANUAL_EDITOR_OWNER) editor.closeEditor(); }, [editor]);
-    // Only live agents are pickable; newest activity first reads naturally.
-    const liveAgents = useAgents({ where: agent => agent.status !== 'closed', orderBy: 'lastActivityAt' }).slice().reverse();
+    // Only live agents of this host are pickable; background helper sessions are
+    // not conversations a manual quote can belong to, and another host's agents
+    // would silently write the draft into a different daemon. `slice().reverse()`
+    // keeps the Paseo 0.21.2 (iOS) ordering behaviour: that client predates
+    // `orderBy: ['lastActivityAt', 'desc']` and needs the array form.
+    const liveAgents = useAgents({
+      hosts: [host.id],
+      where: agent => agent.status !== 'closed' && !agent.background,
+      orderBy: 'lastActivityAt',
+    }).slice().reverse();
     const pickedKey = picked ? scopeKey(picked) : undefined;
     return <View style={{ flex: 1, padding: 20, gap: 14, backgroundColor: theme.colors.surface0 }}>
       <Text style={{ color: theme.colors.foreground, fontSize: fontSizeOf(theme, 'base', 14) }}>手动添加批注</Text>

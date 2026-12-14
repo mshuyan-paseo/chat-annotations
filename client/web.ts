@@ -51,19 +51,34 @@ function currentSelection(): DomSelection | null { return domGlobals.getSelectio
  * composer, so a selection in a message row can be attributed to the exact
  * host/workspace/agent without reading any host internals. The scope itself
  * comes from public pill props, never from the DOM.
+ *
+ * Returns an idempotent cleanup that removes the tag only while it still
+ * belongs to this owner and scope (a newer pill may have retagged the pane). A
+ * pane left tagged after its pill unmounts would keep the selection layer's
+ * MutationObserver and capture-phase scroll listener alive for drafts nobody
+ * can see any more.
  */
-export function tagComposerPane(node: unknown, scope: Scope, ownerId: string, onTagged?: () => void): void {
-  if (Platform.OS !== 'web' || !domGlobals.document || !isDomElement(node)) return;
+export function tagComposerPane(node: unknown, scope: Scope, ownerId: string, onTagged?: () => void): () => void {
+  if (Platform.OS !== 'web' || !domGlobals.document || !isDomElement(node)) return () => {};
   for (let el: DomElement | null = node; el; el = el.parentElement) {
     const chats = el.querySelectorAll('[data-testid="agent-chat-scroll"]');
     if (chats.length === 1) {
-      el.dataset.caScope = JSON.stringify(scope);
+      const serialized = JSON.stringify(scope);
+      el.dataset.caScope = serialized;
       el.dataset.caOwner = ownerId;
       onTagged?.();
-      return;
+      let cleaned = false;
+      return () => {
+        if (cleaned) return;
+        cleaned = true;
+        if (el?.dataset.caOwner !== ownerId || el.dataset.caScope !== serialized) return;
+        delete el.dataset.caScope; delete el.dataset.caOwner;
+        onTagged?.();
+      };
     }
-    if (chats.length > 1) return;
+    if (chats.length > 1) return () => {};
   }
+  return () => {};
 }
 
 function textNodes(root: DomElement): DomNode[] {
@@ -214,16 +229,49 @@ export function startWebAnnotations(runtime: PluginRuntime): () => void {
     const input = document.createElement('textarea'); input.setAttribute('aria-label', '批注问题'); input.placeholder = '针对这段内容，你想问什么？'; input.value = note?.question ?? '';
     const actions = document.createElement('div'); actions.className = 'ca-actions';
     const error = document.createElement('div'); error.className = 'ca-error'; error.setAttribute('role', 'alert');
+    // One write at a time, and never close a newer popup when this one's late
+    // answer lands: a double click must not store two drafts, and opening
+    // another annotation while the first save is in flight must survive it.
+    let saving = false;
+    let saveButton: DomElement;
+    let deleteButton: DomElement | undefined;
+    const stale = () => disposed || popup !== box;
+    const setLocked = (locked: boolean) => {
+      (saveButton as unknown as { disabled: boolean }).disabled = locked;
+      if (deleteButton) (deleteButton as unknown as { disabled: boolean }).disabled = locked;
+    };
+    const fail = (cause: unknown) => {
+      if (stale()) return;
+      saving = false;
+      error.textContent = cause instanceof Error ? cause.message : String(cause);
+      setLocked(false);
+    };
     const save = () => {
+      if (saving) return;
+      saving = true; error.textContent = ''; setLocked(true);
       const session = runtime.registry.get(scope);
       const work = note ? session.update(note.id, note.revision, input.value) : session.add(anchor, input.value);
-      void work.then(() => { push(scope); closePopup(); currentSelection()?.removeAllRanges(); refresh(); }, e => { error.textContent = e instanceof Error ? e.message : String(e); });
+      void work.then(() => {
+        if (disposed) return;
+        push(scope);
+        // A newer editor replaced this one: only refresh, never close it.
+        if (popup !== box) { refresh(); return; }
+        closePopup(); currentSelection()?.removeAllRanges(); refresh();
+      }, fail);
     };
-    if (note) actions.append(button('删除', () => {
+    const remove = () => {
+      if (saving || !note) return;
+      saving = true; error.textContent = ''; setLocked(true);
       const session = runtime.registry.get(scope);
-      void session.remove(note.id, note.revision).then(() => { push(scope); closePopup(); refresh(); }, e => { error.textContent = e instanceof Error ? e.message : String(e); });
-    }));
-    actions.append(button('取消', closePopup), button('保存批注', save, 'ca-primary'));
+      void session.remove(note.id, note.revision).then(() => {
+        if (disposed) return;
+        push(scope);
+        if (popup !== box) { refresh(); return; }
+        closePopup(); refresh();
+      }, fail);
+    };
+    if (note) { deleteButton = button('删除', remove); actions.append(deleteButton); }
+    actions.append(button('取消', closePopup), saveButton = button('保存批注', save, 'ca-primary'));
     box.append(title, quote, input, actions, error); layer.append(box); place(box, rect); input.focus();
     input.addEventListener('keydown', e => { if (e.key === 'Enter' && (e.ctrlKey || e.metaKey) && !e.isComposing) { e.preventDefault(); save(); } });
   }
@@ -303,6 +351,11 @@ export function startWebAnnotations(runtime: PluginRuntime): () => void {
       }
     }
     plans = next;
+    // A draft tab can disappear (closed pane, unmounted pill, missing tag) while
+    // its drafts still exist in the registry. Decide from the DOM every pass,
+    // before the signature short-circuit, so the tree-wide observer and scroll
+    // capture stop as soon as no owned pane shows a draft any more.
+    syncDraftListeners();
     const signature = JSON.stringify(next.map(({ note, rects }) => ({ note, rects })));
     if (signature === marksSignature) return; marksSignature = signature; marks.replaceChildren();
     const placed: { x: number; y: number }[] = [];

@@ -25,7 +25,7 @@ page.on('console', msg => { if (msg.type() === 'error') errors.push(msg.text());
 const url = `http://127.0.0.1:${server.address().port}`;
 let count = 0;
 async function check(name, fn) { await fn(); console.log(`PASS ${++count}: ${name}`); }
-async function annotate(message, quote, question, occurrence = 0) {
+async function selectQuote(message, quote, occurrence = 0) {
   const pos = await page.evaluate(({ message, quote, occurrence }) => {
     const el = document.querySelector(`[data-message-id="${message}"]`);
     el.scrollIntoView({ block: 'center' });
@@ -45,8 +45,15 @@ async function annotate(message, quote, question, occurrence = 0) {
     const rect = r.getClientRects()[0];
     return { x: rect.x + 3, y: rect.y + rect.height / 2 };
   }, { message, quote, occurrence });
+  return pos;
+}
+async function openEditorAt(message, quote, occurrence = 0) {
+  const pos = await selectQuote(message, quote, occurrence);
   await page.mouse.click(pos.x, pos.y, { button: 'right' });
   await page.getByRole('menuitem', { name: '批注', exact: true }).click();
+}
+async function annotate(message, quote, question, occurrence = 0) {
+  await openEditorAt(message, quote, occurrence);
   await page.getByRole('textbox', { name: '批注问题' }).fill(question);
   await page.getByRole('button', { name: '保存批注', exact: true }).click();
 }
@@ -207,6 +214,16 @@ try {
     await pill().waitFor({ state: 'visible' });
     assert.equal(await page.evaluate(() => window.fixture.attachmentCount('a1')), 1);
   });
+  await check('composer keystrokes never re-run the attachment reconciliation', async () => {
+    await page.waitForFunction(() => window.fixture.attachmentCount('a1') === 1);
+    const before = await page.evaluate(() => window.fixture.attachmentScans);
+    const input = page.locator('textarea[data-composer-input]');
+    await input.click();
+    await input.pressSequentially('连续输入五个字', { delay: 20 });
+    await page.waitForTimeout(150);
+    assert.equal(await page.evaluate(() => window.fixture.attachmentScans), before, 'a keystroke must not scan or reconcile the composer attachment');
+    await input.fill('');
+  });
   await check('streaming elsewhere never re-anchors drafted messages; shifted highlights still follow', async () => {
     const marker = page.locator('[data-ca-marker][aria-label="打开批注：复制前的问题"]');
     await marker.waitFor({ state: 'visible' });
@@ -307,6 +324,45 @@ try {
     assert.equal(await page.evaluate(() => localStorage.getItem('paseo.chat-annotations.v2')), null, 'the client never falls back to browser localStorage');
     await page.getByRole('button', { name: '取消', exact: true }).click();
   });
+  await check('a save is single-flight and a late answer never closes a newer editor', async () => {
+    const notesBefore = await page.evaluate(() => window.fixture.serverNotes('a1').length);
+    await page.evaluate(() => { window.fixture.storageOps.length = 0; window.fixture.delayNextStorageWrite('add', 400, 's1'); });
+    await openEditorAt('m2', '另一条消息');
+    await page.getByRole('textbox', { name: '批注问题' }).fill('慢速保存的问题');
+    // Two clicks in the same task: the second must not start a second write.
+    await page.evaluate(() => {
+      const save = [...document.querySelectorAll('.ca-popup button')].find(button => button.textContent === '保存批注');
+      save.click(); save.click();
+    });
+    assert.equal(await page.getByRole('button', { name: '保存批注', exact: true }).isDisabled(), true, 'the write locks the save button');
+    // Another annotation opened while the first write is still in flight.
+    await openEditorAt('m1', '第一段原文');
+    assert.equal(await page.locator('.ca-quote').textContent(), '第一段原文');
+    await page.waitForFunction(count => window.fixture.serverNotes('a1').length === count + 1, notesBefore);
+    await page.waitForTimeout(500);
+    assert.equal(await page.locator('.ca-popup').count(), 1, 'the newer editor stays open');
+    assert.equal(await page.locator('.ca-quote').textContent(), '第一段原文');
+    assert.equal(await page.evaluate(() => window.fixture.storageOps.filter(op => op.op === 'add').length), 1, 'a double click stored exactly one draft');
+    await page.getByRole('button', { name: '取消', exact: true }).click();
+  });
+  await check('a delete is single-flight and locks both write buttons while it runs', async () => {
+    const notesBefore = await page.evaluate(() => window.fixture.serverNotes('a1').length);
+    await page.evaluate(() => { window.fixture.storageOps.length = 0; window.fixture.delayNextStorageWrite('remove', 300, 's1'); });
+    await page.evaluate(() => document.querySelector('[data-message-id="m2"]').scrollIntoView({ block: 'center' }));
+    const marker = page.locator('[data-ca-marker][aria-label="打开批注：慢速保存的问题"]');
+    await marker.waitFor({ state: 'visible' });
+    await marker.click();
+    await page.evaluate(() => {
+      const remove = [...document.querySelectorAll('.ca-popup button')].find(button => button.textContent === '删除');
+      remove.click(); remove.click();
+    });
+    assert.equal(await page.getByRole('button', { name: '删除', exact: true }).isDisabled(), true);
+    assert.equal(await page.getByRole('button', { name: '保存批注', exact: true }).isDisabled(), true);
+    await page.waitForFunction(count => window.fixture.serverNotes('a1').length === count - 1, notesBefore);
+    await page.waitForTimeout(250);
+    assert.equal(await page.evaluate(() => window.fixture.storageOps.filter(op => op.op === 'remove').length), 1, 'a double click removed exactly one draft');
+    assert.equal(await page.locator('.ca-popup').count(), 0, 'the editor closes once the delete resolves');
+  });
   await check('dual host: B owns its selection; A never intercepts or receives B data', async () => {
     await page.evaluate(() => window.fixture.mountHostB());
     await page.waitForSelector('[data-host-panel="s2"][data-ca-scope]');
@@ -362,8 +418,39 @@ try {
   await page.screenshot({ path: 'docs/evidence/desktop-annotations.png' });
   await page.evaluate(() => { document.body.style.background = '#18181b'; document.body.style.color = '#f4f4f5'; document.querySelector('.composer').style.background = '#252529'; document.querySelectorAll('article').forEach(el => el.style.background = '#252529'); });
   await page.waitForTimeout(400); await page.screenshot({ path: 'docs/evidence/desktop-annotations-dark.png' });
+  await check('closing the only drafted tab releases the observer and scroll capture', async () => {
+    await page.waitForFunction(() => window.fixture.attachmentCount('a1', 's1') === 1);
+    await page.evaluate(() => {
+      window.__teardown = { scrollAdds: 0, scrollRemoves: 0, disconnects: 0 };
+      const add = document.addEventListener.bind(document), remove = document.removeEventListener.bind(document);
+      document.addEventListener = (type, listener, options) => {
+        if (type === 'scroll' && options === true) window.__teardown.scrollAdds++;
+        return add(type, listener, options);
+      };
+      document.removeEventListener = (type, listener, options) => {
+        if (type === 'scroll' && options === true) window.__teardown.scrollRemoves++;
+        return remove(type, listener, options);
+      };
+      const disconnect = MutationObserver.prototype.disconnect;
+      MutationObserver.prototype.disconnect = function (...args) {
+        window.__teardown.disconnects++;
+        return disconnect.apply(this, args);
+      };
+    });
+    await page.evaluate(() => window.fixture.closePanel());
+    await page.waitForFunction(() => window.__teardown.scrollRemoves >= 1 && window.__teardown.disconnects >= 1);
+    assert.equal(await page.locator('[data-host-panel="s1"]').count(), 0, 'the closed tab is gone');
+    assert.equal(await page.locator('[data-host-panel="s2"][data-ca-scope]').count(), 1, 'the other host keeps its own tag and listeners');
+    const opsBefore = await page.evaluate(() => window.fixture.storageOps.length);
+    await page.waitForTimeout(300);
+    assert.equal(await page.evaluate(() => window.fixture.storageOps.length), opsBefore, 'the closed tab performs no further host work');
+  });
+  // Re-mount the app so the final cleanup check owns a live panel again.
+  await page.reload();
+  await page.waitForSelector('[data-ca-scope]');
+  await page.waitForFunction(() => window.fixture.attachmentCount('a1') === 1);
   await check('cleanup removes overlay, tags and registrations', async () => {
-    await page.evaluate(() => { window.cleanupAnnotations(); window.fixture.cleanupHostB(); });
+    await page.evaluate(() => { window.cleanupAnnotations(); window.fixture.cleanupHostB?.(); });
     await page.waitForFunction(() => document.querySelectorAll('[data-ca-owned]').length === 0);
     assert.equal(await page.locator('[data-ca-owned]').count(), 0);
     assert.equal(await page.locator('[data-ca-scope]').count(), 0);
