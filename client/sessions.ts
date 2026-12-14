@@ -51,6 +51,8 @@ class HostSession implements AnnotationSession {
   revision = 0;
   private disposed = false;
   private refCount = 0;
+  /** RPCs in flight hold an implicit lease so the idle timer cannot dispose mid-request. */
+  private inFlight = 0;
   private idleTimer?: ReturnType<typeof setTimeout>;
   private listeners = new Set<() => void>();
   private queue: Promise<unknown> = Promise.resolve();
@@ -104,7 +106,7 @@ class HostSession implements AnnotationSession {
     this.idleTimer = undefined;
   }
   private scheduleIdleDispose(): void {
-    if (this.disposed || this.refCount > 0 || this.idleTimer !== undefined) return;
+    if (this.disposed || this.refCount > 0 || this.inFlight > 0 || this.idleTimer !== undefined) return;
     this.idleTimer = setTimeout(() => {
       this.idleTimer = undefined;
       this.disposeIfIdle();
@@ -118,7 +120,7 @@ class HostSession implements AnnotationSession {
    * later send/clear from any device is still observed.
    */
   private disposeIfIdle(): void {
-    if (this.disposed || this.refCount > 0) return;
+    if (this.disposed || this.refCount > 0 || this.inFlight > 0) return;
     if (this.store.drafts(this.scope).length > 0) return;
     this.dispose();
     this.onIdle?.(this);
@@ -147,9 +149,18 @@ class HostSession implements AnnotationSession {
   private request(request: MobileRequest): Promise<void> {
     if (scopeKey(request.scope) !== scopeKey(this.scope)) return Promise.reject(new Error('批注不属于当前会话。'));
     const work = async () => { this.applySnapshot(await this.call(request)); };
+    // An idle lease must not release the session while its own RPC is still in
+    // flight: a disposed session drops the response, so a transient lookup would
+    // silently lose the read it asked for.
+    this.inFlight++;
+    this.cancelIdleDispose();
     const result = this.queue.then(work, work);
-    this.queue = result.catch(error => { if (this.disposed) return; this.error = error instanceof Error ? error.message : String(error); this.emit(); });
-    return result;
+    const settled = result.finally(() => {
+      this.inFlight = Math.max(0, this.inFlight - 1);
+      if (this.inFlight === 0 && this.refCount === 0) this.scheduleIdleDispose();
+    });
+    this.queue = settled.catch(error => { if (this.disposed) return; this.error = error instanceof Error ? error.message : String(error); this.emit(); });
+    return settled;
   }
   load(): Promise<void> {
     this.ensureSubscription();
