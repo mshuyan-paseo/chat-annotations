@@ -54,6 +54,21 @@ SDK exposes no selected-text API; it relies on the stable `data-message-id` /
 If a future client changes those attributes, selection attribution degrades
 to "no annotation menu" rather than misattributing quotes.
 
+## UI verification gate
+
+`npm run verify:ui` runs both real-browser suites: `test:browser` (desktop web
+selection, annotation, attachment and teardown) and `test:native-ui` (native
+React lifecycle with a host double). `node scripts/release.mjs` runs the
+deterministic gates (`typecheck`, `build:check`, `test`) always, and runs this
+gate only when `CA_UI_GATE=1` is set; without it the release prints
+`[release] skipping verify:ui (set CA_UI_GATE=1 to run browser/native UI E2E)`.
+
+The suites start headless Chromium; `CA_BROWSER_CHANNEL` pins an explicit
+Playwright channel, otherwise the bundled Chromium is used with a fallback to
+the system `msedge`. Screenshots and `browser-results.json` are written to the
+system temp directory by default so a gate run never dirties the repository;
+set `CA_EVIDENCE_DIR=docs/evidence` to write them into the repository instead.
+
 ## Upgrade check
 
 Run these steps after any Paseo upgrade:
@@ -62,13 +77,12 @@ Run these steps after any Paseo upgrade:
 2. Run `npm install`.
 3. Run `npm run typecheck`.
 4. Run `npm test`.
-5. Run `npm run test:native-ui`.
-6. Run `npm run test:browser`.
-7. Reinstall/reload the plugin through the master-controlled release flow.
-8. On desktop Web and Electron, verify selection → annotation → attachment →
+5. Run `npm run verify:ui` (browser and native UI E2E).
+6. Reinstall/reload the plugin through the master-controlled release flow.
+7. On desktop Web and Electron, verify selection → annotation → attachment →
    send (with and without body text), external attachment removal, and reload
    restore.
-9. On iOS and Android, verify the native selection menu shows “批注” on a
+8. On iOS and Android, verify the native selection menu shows “批注” on a
    completed message and a selected fragment creates an annotation; verify the
    message-level annotation entry, streaming skip, the pill manager, and the
    Command Center manual fallback. If the selection menu item is missing after

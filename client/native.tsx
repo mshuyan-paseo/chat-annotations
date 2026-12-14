@@ -102,9 +102,10 @@ export function registerNativeSurfaces(client: PluginClientContext, runtime: Plu
     useEffect(() => () => { if (editor.getEditing()?.owner === MANUAL_EDITOR_OWNER) editor.closeEditor(); }, [editor]);
     // Only live agents of this host are pickable; background helper sessions are
     // not conversations a manual quote can belong to, and another host's agents
-    // would silently write the draft into a different daemon. `slice().reverse()`
-    // keeps the Paseo 0.21.2 (iOS) ordering behaviour: that client predates
-    // `orderBy: ['lastActivityAt', 'desc']` and needs the array form.
+    // would silently write the draft into a different daemon. `orderBy` accepts
+    // a single key as well as a `[key, "asc" | "desc"]` tuple, so the string
+    // form below is the SDK's legal shorthand; `slice().reverse()` only changes
+    // the picker's display order.
     const liveAgents = useAgents({
       hosts: [host.id],
       where: agent => agent.status !== 'closed' && !agent.background,

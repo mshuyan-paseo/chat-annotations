@@ -82,11 +82,13 @@ test('an empty sync pass is reported only after repeated passes with no host in 
     await hostedPass(reporting);
     for (let pass = 1; pass < EMPTY_SYNC_PASSES_BEFORE_REPORT; pass++) await emptyPass(reporting);
     assert.deepEqual(attempts, [], 'below the threshold the absence stays in the console');
-    assert.ok(console.lines.some(line => String(line[0]).includes('暂未找到')), 'and is written to the console');
+    const noHostLines = () => console.lines.filter(line => String(line[0]).includes('暂未找到')).length;
+    assert.equal(noHostLines(), 1, 'a continuous absence is written to the console once');
     // Another view finds a host in a later pass: the absence was not persistent.
     await hostedPass(reporting);
     for (let pass = 1; pass < EMPTY_SYNC_PASSES_BEFORE_REPORT; pass++) await emptyPass(reporting);
     assert.deepEqual(attempts, [], 'a pass with a host resets the count');
+    assert.equal(noHostLines(), 2, 'a new absence after a host appeared gets its own single line');
     for (let pass = 0; pass < EMPTY_SYNC_PASSES_BEFORE_REPORT; pass++) await emptyPass(reporting);
     assert.deepEqual(attempts, [{ reason: 'selection-menu-unavailable', detail: 'no selection host found' }]);
     // The console line is written once per plugin load; the previous test already wrote it.

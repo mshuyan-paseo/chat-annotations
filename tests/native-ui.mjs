@@ -1,7 +1,7 @@
 import { build } from 'esbuild';
-import { chromium } from 'playwright';
 import { createServer } from 'node:http';
 import assert from 'node:assert/strict';
+import { launchHeadlessChromium } from './launch-chromium.mjs';
 
 // Real React lifecycle with a native host double. Verifies the public-contract
 // native flow (streaming skip, message entry, attachment sync both ways,
@@ -254,7 +254,7 @@ const bundle = await build({
 });
 const server = createServer((request, response) => { response.setHeader('Content-Type', 'text/html; charset=utf-8'); response.end('<meta charset="utf-8"><div id="root"></div><script>' + bundle.outputFiles[0].text.replaceAll('</script', '<\\/script') + '</script>'); });
 await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
-const browser = await chromium.launch({ channel: 'msedge', headless: true });
+const browser = await launchHeadlessChromium();
 const url = 'http://127.0.0.1:' + server.address().port;
 let count = 0;
 async function check(name, fn) { await fn(); console.log(`PASS ${++count}: ${name}`); }
@@ -403,12 +403,12 @@ try {
     assert.equal(await absent.page.evaluate(() => window.nativeMenuItems().length), 0);
     assert.deepEqual(absent.errors, []);
     // No host on the first syncs. That can still be a view that is not ready, so it is
-    // only written to the console; one console line stands for one render pass.
+    // only written to the console; one console line stands for one continuous absence.
     const threshold = await absent.page.evaluate(() => window.EMPTY_SYNC_PASSES_BEFORE_REPORT);
     assert.deepEqual(await absent.page.evaluate(() => window.nativeDiagnostics), [], 'nothing is reported before the threshold');
     const consoleOnly = () => absent.warnings.filter(text => text.includes('暂未找到')).length;
     const passesAtMount = consoleOnly();
-    assert.ok(passesAtMount >= 1, 'the absence is visible in the console');
+    assert.equal(passesAtMount, 1, 'the absence is visible in the console');
     assert.ok(passesAtMount < threshold, 'fewer passes than the threshold have elapsed since mounting');
     let passes = passesAtMount;
     while (passes < threshold) {
@@ -418,7 +418,7 @@ try {
     await absent.page.waitForFunction(() => window.nativeDiagnostics.length === 1);
     assert.deepEqual(await absent.page.evaluate(() => window.nativeDiagnostics), [{ reason: 'selection-menu-unavailable', detail: 'no selection host found' }]);
     assert.equal(absent.warnings.filter(text => text.includes('已降级')).length, 1, 'the persistent absence is announced once');
-    assert.equal(consoleOnly(), passes, 'one console line per empty render pass');
+    assert.equal(consoleOnly(), 1, 'repeated render passes do not flood the console');
     await absent.page.evaluate(() => window.nativeRerender());
     await absent.page.waitForTimeout(200);
     assert.equal(await absent.page.evaluate(() => window.nativeDiagnostics.length), 1, 'the report stays one-shot across renders');

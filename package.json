@@ -17,7 +17,8 @@
     "typecheck": "tsc --noEmit",
     "build:check": "node scripts/check-host-compile.mjs && node scripts/check-ui-contract.mjs",
     "test:browser": "node tests/browser.mjs",
-    "test:native-ui": "node tests/native-ui.mjs"
+    "test:native-ui": "node tests/native-ui.mjs",
+    "verify:ui": "npm run test:browser && npm run test:native-ui"
   },
   "devDependencies": {
     "@getpaseo/plugin": "0.21.3",

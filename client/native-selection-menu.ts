@@ -85,6 +85,8 @@ let warnedByNoHost = false;
 let reportEpoch = 0;
 /** The degradation is announced in the console once, whether or not its report is delivered. */
 let announced = false;
+/** The no-host line is written once per continuous absence; a host appearing resets it. */
+let noHostWarned = false;
 function failureText(reason: unknown): string {
   const text = reason instanceof Error ? reason.message : typeof reason === 'string' ? reason : '';
   return text.replace(/\s+/g, ' ').trim().slice(0, 200) || 'unknown';
@@ -114,11 +116,18 @@ function syncFoundHost(): void {
   // Bumping the epoch invalidates any still-in-flight report's late rejection: it
   // no longer owns the lock, so it must not release the next report's lock.
   if (warnedByNoHost) { warned = false; warnedByNoHost = false; emptyPasses = 0; ++reportEpoch; }
+  // The next absence is a new episode and therefore worth one console line again.
+  noHostWarned = false;
 }
 function syncFoundNoHost(notify: Notifier): void {
   if (passOpen) return;
   passNotifier = notify;
-  console.warn('[chat-annotations] 暂未找到原生选区菜单宿主，重新渲染后会再次尝试。');
+  // One line per continuous absence, not one per render pass: the console used
+  // to be flooded while no host exists. A host appearing later resets the flag.
+  if (!noHostWarned) {
+    noHostWarned = true;
+    console.warn('[chat-annotations] 暂未找到原生选区菜单宿主，重新渲染后会再次尝试。');
+  }
   openPass();
 }
 function createNotifier(hooks: SelectionMenuHooks): Notifier {

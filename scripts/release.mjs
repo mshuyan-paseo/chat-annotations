@@ -67,6 +67,12 @@ function runWorkspaceChecks() {
   if (scripts.typecheck) runNpmScript('typecheck');
   if (scripts['build:check']) runNpmScript('build:check');
   if (scripts.test) runNpmScript('test');
+  // The browser/native UI gate needs a real browser and is opt-in so a release
+  // on a headless machine still runs the deterministic gates.
+  if (scripts['verify:ui']) {
+    if (process.env.CA_UI_GATE === '1') runNpmScript('verify:ui');
+    else console.log('[release] skipping verify:ui (set CA_UI_GATE=1 to run browser/native UI E2E)');
+  }
 }
 
 function requireObject(value, label) {

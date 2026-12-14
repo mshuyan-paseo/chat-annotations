@@ -1,8 +1,10 @@
 import { build } from 'esbuild';
-import { chromium } from 'playwright';
 import { createServer } from 'node:http';
 import { mkdir, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import assert from 'node:assert/strict';
+import { launchHeadlessChromium } from './launch-chromium.mjs';
 
 const bundle = await build({
   entryPoints: ['tests/fixture.jsx'], bundle: true, write: false, format: 'iife', sourcemap: 'inline',
@@ -17,12 +19,15 @@ const bundle = await build({
 const html = `<!doctype html><meta charset="utf-8"><style>body{font:16px system-ui;background:#f5f5f6;color:#252529;margin:0}main{max-width:780px;margin:40px auto;padding-bottom:300px}article{padding:20px;background:white;border-radius:12px;margin:20px 0;line-height:1.7}.composer{position:fixed;bottom:30px;width:780px;background:white;box-shadow:0 8px 40px #0002;border:1px solid #ddd;border-radius:14px;padding:14px;box-sizing:border-box}textarea{background:transparent;color:inherit;font:inherit;width:100%;height:70px;border:0;resize:none}.actions{display:flex;justify-content:space-between}button{cursor:pointer}.katex-mathml{position:absolute;clip:rect(1px,1px,1px,1px);padding:0;border:0;height:1px;width:1px;overflow:hidden}</style><div id="root"></div><script>${bundle.outputFiles[0].text.replaceAll('</script', '<\\/script')}</script>`;
 const server = createServer((req, res) => { res.setHeader('Content-Type', 'text/html; charset=utf-8'); res.end(html); });
 await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
-const browser = await chromium.launch({ channel: 'msedge', headless: true });
+const browser = await launchHeadlessChromium();
 const page = await browser.newPage({ viewport: { width: 1200, height: 900 } });
 page.setDefaultTimeout(7000);
 const errors = []; page.on('pageerror', e => errors.push(e.stack ?? e.message));
 page.on('console', msg => { if (msg.type() === 'error') errors.push(msg.text()); });
 const url = `http://127.0.0.1:${server.address().port}`;
+// Evidence goes to the system temp directory by default, so a gate run never
+// dirties the repository. `CA_EVIDENCE_DIR=docs/evidence` writes it there.
+const evidenceDir = process.env.CA_EVIDENCE_DIR?.trim() || join(tmpdir(), 'chat-annotations-browser-evidence');
 let count = 0;
 async function check(name, fn) { await fn(); console.log(`PASS ${++count}: ${name}`); }
 async function selectQuote(message, quote, occurrence = 0) {
@@ -414,10 +419,10 @@ try {
     assert.equal(await page.evaluate(() => window.fixture.serverNotes('a1', 's2').length), 1);
     await page.waitForFunction(() => !!document.querySelector('[data-ca-marker][aria-label="打开批注：A主机后续的问题"]'));
   });
-  await mkdir('docs/evidence', { recursive: true });
-  await page.screenshot({ path: 'docs/evidence/desktop-annotations.png' });
+  await mkdir(evidenceDir, { recursive: true });
+  await page.screenshot({ path: join(evidenceDir, 'desktop-annotations.png') });
   await page.evaluate(() => { document.body.style.background = '#18181b'; document.body.style.color = '#f4f4f5'; document.querySelector('.composer').style.background = '#252529'; document.querySelectorAll('article').forEach(el => el.style.background = '#252529'); });
-  await page.waitForTimeout(400); await page.screenshot({ path: 'docs/evidence/desktop-annotations-dark.png' });
+  await page.waitForTimeout(400); await page.screenshot({ path: join(evidenceDir, 'desktop-annotations-dark.png') });
   await check('closing the only drafted tab releases the observer and scroll capture', async () => {
     await page.waitForFunction(() => window.fixture.attachmentCount('a1', 's1') === 1);
     await page.evaluate(() => {
@@ -459,7 +464,8 @@ try {
     assert.deepEqual(errors, []);
     assert.deepEqual(await page.evaluate(() => window.__toastErrors), []);
   });
-  await writeFile('docs/evidence/browser-results.json', JSON.stringify({ passed: count, pageErrors: errors, date: new Date().toISOString() }, null, 2));
+  await writeFile(join(evidenceDir, 'browser-results.json'), JSON.stringify({ passed: count, pageErrors: errors, date: new Date().toISOString() }, null, 2));
+  console.log(`PASS browser E2E: ${count} checks; evidence written to ${evidenceDir}`);
 } catch (error) {
   console.error('Captured page errors:', errors);
   console.log(await page.evaluate(() => ({ body: document.body.innerText.slice(-3000), serverNotes: window.fixture?.serverNotes?.('a1'), clientLocalStorage: localStorage.getItem('paseo.chat-annotations.v2'), calls: window.fixture?.calls, errors: [] })));
