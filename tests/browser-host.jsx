@@ -1,5 +1,7 @@
 import React, { createContext, forwardRef, useContext, useState, useSyncExternalStore } from 'react';
 import { createPortal } from 'react-dom';
+import { AnnotationStore } from './shared/store.ts';
+import { scopeKey } from './shared/model.ts';
 
 // ---- fixture state: models the official composer attachment contract ----
 export const controls = window.fixture = {
@@ -101,7 +103,95 @@ export const TextInput = ({ accessibilityLabel, defaultValue, value, onChangeTex
     onChange={event => onChangeText(event.target.value)} />
 );
 export const defineRpc = contract => contract;
+export const defineSubscription = contract => contract;
 export const PluginAttachmentSearchPayloadSchema = { safeParse: value => ({ success: true, data: value }) };
+
+// ---- host storage double: models the daemon's MobileStorage + watch contract ----
+// The plugin client itself never touches localStorage. This double keeps its
+// "disk" there so drafts survive page.reload() exactly like the real daemon's
+// plugin-data folder survives an app reload; each host owns an isolated server
+// instance (epoch, per-scope seq, watchers), mirroring one daemon per host.
+const EMPTY_RAW = JSON.stringify({ version: 2, notes: [], batchIds: {}, attachmentRevisions: {} });
+const diskKey = hostId => `paseo.chat-annotations.test-server-disk.${hostId}`;
+const servers = new Map();
+function serverFor(hostId) {
+  let server = servers.get(hostId);
+  if (!server) {
+    let disk = {};
+    try { disk = JSON.parse(localStorage.getItem(diskKey(hostId)) ?? '{}'); } catch { disk = {}; }
+    server = {
+      epoch: `epoch-${hostId}-${Math.random().toString(36).slice(2, 10)}`,
+      seqs: new Map(), raws: new Map(Object.entries(disk)), watchers: new Map(),
+      queue: Promise.resolve(), failure: null,
+    };
+    servers.set(hostId, server);
+  }
+  return server;
+}
+function snapshotOf(server, id) { return { raw: server.raws.get(id) ?? EMPTY_RAW, epoch: server.epoch, seq: server.seqs.get(id) ?? 0 }; }
+async function runOp(server, hostId, request) {
+  const id = scopeKey(request.scope);
+  let raw = server.raws.get(id) ?? null;
+  const previous = raw;
+  const store = new AnnotationStore({ read: () => raw, write: value => { raw = value; } });
+  if (request.op === 'add') store.add(request.scope, request.anchor, request.question);
+  else if (request.op === 'update') store.update(request.scope, request.id, request.revision, request.question);
+  else if (request.op === 'remove') store.remove(request.scope, request.id, request.revision);
+  else if (request.op === 'clear') store.clear(request.scope);
+  if (raw !== previous) {
+    // Injected disk failure: nothing is committed, seq stays, watchers stay silent.
+    if (server.failure) { const message = server.failure; server.failure = null; throw new Error(message); }
+    // Persist the "disk" first: a failed write commits nothing in memory either.
+    const nextDisk = Object.fromEntries(server.raws);
+    nextDisk[id] = raw;
+    localStorage.setItem(diskKey(hostId), JSON.stringify(nextDisk));
+    server.raws.set(id, raw);
+    const seq = (server.seqs.get(id) ?? 0) + 1;
+    server.seqs.set(id, seq);
+    const snapshot = { raw, epoch: server.epoch, seq };
+    const listeners = server.watchers.get(id);
+    if (listeners) for (const listener of [...listeners]) listener(snapshot);
+    return snapshot;
+  }
+  return snapshotOf(server, id);
+}
+function enqueue(server, work) { const result = server.queue.then(work, work); server.queue = result.catch(() => {}); return result; }
+function hostRpc(hostId, contract, request) {
+  if (contract.name === 'chat-annotations.search') return Promise.resolve({ items: [] });
+  if (contract.name === 'mobile.annotations.state') {
+    const server = serverFor(hostId);
+    return enqueue(server, () => runOp(server, hostId, request));
+  }
+  return Promise.reject(new Error('unexpected rpc ' + contract.name));
+}
+function hostSubscribe(hostId, contract, input, onEvent) {
+  if (contract.name !== 'annotations.state.watch') throw new Error('unexpected subscription ' + contract.name);
+  const server = serverFor(hostId);
+  const id = scopeKey(input.scope);
+  let cancelled = false;
+  // Atomic inside the serial queue: initial snapshot + registration in one turn.
+  const work = async () => {
+    const snapshot = await runOp(server, hostId, { op: 'read', scope: input.scope });
+    if (cancelled) return;
+    let listeners = server.watchers.get(id);
+    if (!listeners) { listeners = new Set(); server.watchers.set(id, listeners); }
+    listeners.add(onEvent);
+    onEvent(snapshot);
+  };
+  const result = enqueue(server, work);
+  const handle = () => {
+    cancelled = true;
+    const listeners = server.watchers.get(id);
+    if (listeners) { listeners.delete(onEvent); if (!listeners.size) server.watchers.delete(id); }
+  };
+  handle.ready = result.then(() => {});
+  handle.ready.catch(() => { /* a refused registration surfaces through the load() read RPC */ });
+  handle.release = async () => { handle(); };
+  return handle;
+}
+controls.serverSnapshot = (agentId, hostId = 's1') => snapshotOf(serverFor(hostId), scopeKey({ serverId: hostId, workspaceId: 'w1', agentId }));
+controls.serverNotes = (agentId, hostId = 's1') => JSON.parse(controls.serverSnapshot(agentId, hostId).raw).notes;
+controls.failNextStorageWrite = (hostId = 's1', message) => { serverFor(hostId).failure = message; };
 
 // ---- host doubles: per-host registrations + pill rendering ----
 const registrations = new Map(); // hostId -> { pillItems, attachmentSources }
@@ -115,7 +205,8 @@ export const layout = { compact: false, platform: 'web' };
 export function createClient(hostId = 's1') {
   const reg = registrationFor(hostId);
   return {
-    rpc: async contract => { if (contract.name === 'chat-annotations.search') return { items: [] }; throw new Error('unexpected rpc ' + contract.name); },
+    rpc: (contract, request) => hostRpc(hostId, contract, request),
+    subscribe: (contract, input, onEvent) => hostSubscribe(hostId, contract, input, onEvent),
     addAttachmentSource(source) { reg.attachmentSources.push(source); return () => { const i = reg.attachmentSources.indexOf(source); if (i >= 0) reg.attachmentSources.splice(i, 1); }; },
     addComposerPillItem(item) { reg.pillItems.push(item); emit(); return () => { const i = reg.pillItems.indexOf(item); if (i >= 0) reg.pillItems.splice(i, 1); emit(); }; },
     composers(selector) { return [composerFor(selector.agentId ?? 'a1', hostId)]; },

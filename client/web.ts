@@ -2,38 +2,20 @@
 import { Platform } from 'react-native';
 import { copyText } from '@getpaseo/plugin/client/ui';
 import type { Anchor, Annotation, Scope } from '../shared/model.ts';
-import { isQuotaExceeded, QUOTA_MESSAGE, type Persistence } from '../shared/store.ts';
 import type { PluginRuntime } from './runtime.ts';
 
 /**
  * Web-only selection surface. All DOM access lives in this platform-guarded
- * file; it is event-driven (context menu, scroll, resize, mutation, storage)
- * with no polling. Sending is never intercepted: drafts ride the official
- * composer attachment maintained by the shared sync.
+ * file; it is event-driven (context menu, scroll, resize, mutation, host draft
+ * pushes) with no polling. Drafts are persisted on the host and arrive through
+ * the session registry's subscription; sending is never intercepted: drafts
+ * ride the official composer attachment maintained by the shared sync.
  */
-const STORAGE = 'paseo.chat-annotations.v2';
-/** Same-window storage notification: native `storage` events only cross windows. */
-const STORAGE_EVENT = 'paseo:chat-annotations-storage';
 const OWN = '[data-ca-owned]';
 /** Mirrors Paseo 0.20.3's own rendered-text extraction: hidden KaTeX MathML and
  * aria-hidden presentation never enter quotes; single-line KaTeX spans are
  * tolerated by clamping selection endpoints to the nearest visible text. */
 const EXCLUDED = `button,[role="button"],script,style,[aria-hidden="true"],.katex-mathml,annotation,annotation-xml,[data-paseo-markdown-ignore="true"],${OWN}`;
-
-export function createWebPersistence(instanceId: string): Persistence {
-  return {
-    read: () => localStorage.getItem(STORAGE),
-    write: value => {
-      // The editor shows the rejection message as-is: translate the browser's
-      // raw quota error, keep every other failure untouched.
-      try { localStorage.setItem(STORAGE, value); }
-      catch (error) { if (isQuotaExceeded(error)) throw new Error(QUOTA_MESSAGE); throw error; }
-      // Tell the other host instances in this same window (native `storage`
-      // events never fire here); each ignores its own echo by owner id.
-      window.dispatchEvent(new CustomEvent(STORAGE_EVENT, { detail: { owner: instanceId } }));
-    },
-  };
-}
 
 /**
  * Tags the agent pane that contains both the chat scroll area and this pill's
@@ -157,6 +139,8 @@ export function startWebAnnotations(runtime: PluginRuntime): () => void {
   `;
   document.head.append(style); document.body.append(layer);
   let popup: HTMLElement | undefined, toast: HTMLElement | undefined, toastTimer: ReturnType<typeof setTimeout> | undefined;
+  /** The note whose editor popup is open; a remote push only closes it when this exact note was removed. */
+  let editingNote: { scope: Scope; note: Annotation } | undefined;
   let frame = 0, marksSignature = '';
 
   function owned(tag: string, className: string): HTMLElement {
@@ -184,13 +168,14 @@ export function startWebAnnotations(runtime: PluginRuntime): () => void {
     const composer = runtime.client.composers({ agentId: scope.agentId })[0];
     if (composer) runtime.sync.push(composer, session.store, scope);
   }
-  function closePopup(): void { popup?.remove(); popup = undefined; }
+  function closePopup(): void { popup?.remove(); popup = undefined; editingNote = undefined; }
   function place(el: HTMLElement, rect: { left: number; bottom: number }): void {
     el.style.left = `${Math.max(12, Math.min(rect.left, innerWidth - el.offsetWidth - 12))}px`;
     el.style.top = `${Math.max(12, Math.min(rect.bottom + 8, innerHeight - el.offsetHeight - 12))}px`;
   }
   function editor(scope: Scope, anchor: Anchor, rect: { left: number; bottom: number }, note?: Annotation): void {
-    closePopup(); const box = popup = owned('div', 'ca-popup'); box.setAttribute('role', 'dialog'); box.setAttribute('aria-label', '聊天批注');
+    closePopup(); editingNote = note ? { scope, note } : undefined;
+    const box = popup = owned('div', 'ca-popup'); box.setAttribute('role', 'dialog'); box.setAttribute('aria-label', '聊天批注');
     const title = document.createElement('strong'); title.textContent = '批注';
     const quote = document.createElement('div'); quote.className = 'ca-quote'; quote.textContent = anchor.quote;
     const input = document.createElement('textarea'); input.setAttribute('aria-label', '批注问题'); input.placeholder = '针对这段内容，你想问什么？'; input.value = note?.question ?? '';
@@ -302,23 +287,21 @@ export function startWebAnnotations(runtime: PluginRuntime): () => void {
   }
   function refresh(): void { if (!disposed) renderMarks(); }
   function schedule(): void { if (!frame && !disposed) frame = requestAnimationFrame(() => { frame = 0; refresh(); }); }
-  /** Drafts or shared storage changed: rebuild every anchor on the next frame. */
-  function rescheduleAll(): void { if (!disposed) { touched = null; schedule(); } }
+  /** Drafts changed locally or through a host push: rebuild every anchor on the
+   * next frame. A remote push never closes a popup the user may be editing;
+   * only the remote removal of the very note being edited closes its editor
+   * (a normal save already closes it through the save flow). */
+  function rescheduleAll(): void {
+    if (disposed) return;
+    const editing = editingNote;
+    if (popup && editing) {
+      const store = runtime.registry.get(editing.scope).store;
+      if (!store.drafts(editing.scope).some(note => note.id === editing.note.id)) closePopup();
+    }
+    touched = null; schedule();
+  }
   function outside(e: PointerEvent): void { if (popup && e.target instanceof Node && !popup.contains(e.target)) closePopup(); }
   function escape(e: KeyboardEvent): void { if (e.key === 'Escape' && popup) { e.stopPropagation(); closePopup(); } }
-  function externalStorageChange(): void {
-    runtime.registry.reloadWebStorage(); closePopup();
-    if (!disposed) { touched = null; refresh(); }
-  }
-  function storage(e: StorageEvent): void {
-    if (e.key !== STORAGE) return;
-    externalStorageChange();
-  }
-  function sameWindowStorage(e: Event): void {
-    // Another instance in this same window wrote storage; ignore our own echo.
-    if ((e as CustomEvent<{ owner?: string }>).detail?.owner === runtime.instanceId) return;
-    externalStorageChange();
-  }
   const observer = new MutationObserver(mutations => {
     if (mutations.every(m => m.target instanceof Element && m.target.closest(OWN))) return;
     touch(mutations);
@@ -333,8 +316,7 @@ export function startWebAnnotations(runtime: PluginRuntime): () => void {
   document.addEventListener('keydown', escape, true);
   document.addEventListener('pointerdown', outside, true);
   document.addEventListener('scroll', schedule, true);
-  window.addEventListener('resize', schedule); window.addEventListener('storage', storage);
-  window.addEventListener(STORAGE_EVENT, sameWindowStorage);
+  window.addEventListener('resize', schedule);
   refresh();
   return () => {
     if (disposed) return; disposed = true;
@@ -344,8 +326,7 @@ export function startWebAnnotations(runtime: PluginRuntime): () => void {
     document.removeEventListener('keydown', escape, true);
     document.removeEventListener('pointerdown', outside, true);
     document.removeEventListener('scroll', schedule, true);
-    window.removeEventListener('resize', schedule); window.removeEventListener('storage', storage);
-    window.removeEventListener(STORAGE_EVENT, sameWindowStorage);
+    window.removeEventListener('resize', schedule);
     // Only untag this instance's panes; other hosts keep their own tags.
     for (const el of Array.from(document.querySelectorAll<HTMLElement>('[data-ca-scope]'))) {
       if (el.dataset.caOwner !== runtime.instanceId) continue;

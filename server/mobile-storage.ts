@@ -3,24 +3,62 @@ import { mkdir, readFile, writeFile, rename, unlink } from 'node:fs/promises';
 import { join } from 'node:path';
 import { homedir } from 'node:os';
 import { AnnotationStore } from '../shared/store.ts';
-import { scopeKey } from '../shared/model.ts';
-import type { MobileRequest } from '../shared/mobile-rpc.ts';
+import { scopeKey, type Scope } from '../shared/model.ts';
+import type { MobileRequest, MobileStateSnapshot } from '../shared/mobile-rpc.ts';
+
+const EMPTY_RAW = JSON.stringify({ version: 2, notes: [], batchIds: {}, attachmentRevisions: {} });
 
 export class MobileStorage {
+  /** One epoch per storage instance (daemon/plugin lifetime); a restart rotates it so clients accept the seq reset. */
+  readonly epoch = randomUUID();
   private queue: Promise<unknown> = Promise.resolve();
   private folder: string;
+  /** Monotonic per-scope change counter; only an actual, persisted change advances it. */
+  private seq = new Map<string, number>();
+  private watchers = new Map<string, Set<(snapshot: MobileStateSnapshot) => void>>();
   constructor(folder = join(process.env.PASEO_HOME ?? join(homedir(), '.paseo'), 'plugin-data', 'chat-annotations-mobile')) { this.folder = folder; }
-  action(request: MobileRequest): Promise<string> {
+  action(request: MobileRequest): Promise<MobileStateSnapshot> {
     const work = () => this.run(request);
     const result = this.queue.then(work, work); this.queue = result.catch(() => {}); return result;
   }
-  private async run(request: MobileRequest): Promise<string> {
-    const key = createHash('sha256').update(scopeKey(request.scope)).digest('hex');
+  /**
+   * Register a watcher atomically inside the serial queue: the initial snapshot
+   * is read in the same queued turn as the registration, so writes that happened
+   * before the subscribe are already contained in it and no later actual change
+   * can slip through the gap. `ready` resolves once the initial snapshot was
+   * delivered (it rejects when the draft cannot be read); `unsubscribe` is
+   * idempotent and also cancels a registration that has not run yet.
+   */
+  watch(scope: Scope, listener: (snapshot: MobileStateSnapshot) => void): { ready: Promise<void>; unsubscribe: () => void } {
+    const id = scopeKey(scope);
+    let cancelled = false;
+    const work = async () => {
+      const snapshot = await this.run({ op: 'read', scope });
+      if (cancelled) return;
+      let listeners = this.watchers.get(id);
+      if (!listeners) { listeners = new Set(); this.watchers.set(id, listeners); }
+      listeners.add(listener);
+      listener(snapshot);
+    };
+    const result = this.queue.then(work, work);
+    this.queue = result.catch(() => {});
+    return {
+      ready: result.then(() => {}),
+      unsubscribe: () => {
+        cancelled = true;
+        const listeners = this.watchers.get(id);
+        if (listeners) { listeners.delete(listener); if (listeners.size === 0) this.watchers.delete(id); }
+      },
+    };
+  }
+  private async run(request: MobileRequest): Promise<MobileStateSnapshot> {
+    const id = scopeKey(request.scope);
+    const key = createHash('sha256').update(id).digest('hex');
     // version 2 drafts live in `${key}.v2.json`, isolated from the v0.1.x `${key}.json`
-    // ledger the way the web client isolates `paseo.chat-annotations.v2`. The legacy file is
-    // only read (never modified or removed): a valid version 2 draft written by v0.2.0 before
-    // this split is adopted as the starting state, while version 1 or unparseable files keep
-    // their bytes and start an empty v2 store.
+    // ledger the way the web client used to isolate `paseo.chat-annotations.v2`. The legacy
+    // file is only read (never modified or removed): a valid version 2 draft written by v0.2.0
+    // before this split is adopted as the starting state, while version 1 or unparseable files
+    // keep their bytes and start an empty v2 store.
     const file = join(this.folder, `${key}.v2.json`);
     const legacy = join(this.folder, `${key}.json`);
     let raw: string | null = await this.readIfExists(file);
@@ -39,8 +77,15 @@ export class MobileStorage {
       const temporary = `${file}.${randomUUID()}.tmp`;
       try { await writeFile(temporary, raw!, 'utf8'); await rename(temporary, file); }
       catch (error) { await unlink(temporary).catch(() => {}); throw error; }
+      // Only a persisted change advances seq and notifies the scope's watchers.
+      const seq = (this.seq.get(id) ?? 0) + 1;
+      this.seq.set(id, seq);
+      const snapshot: MobileStateSnapshot = { raw: raw!, epoch: this.epoch, seq };
+      const listeners = this.watchers.get(id);
+      if (listeners) for (const listener of [...listeners]) listener(snapshot);
+      return snapshot;
     }
-    return raw ?? JSON.stringify({ version: 2, notes: [], batchIds: {}, attachmentRevisions: {} });
+    return { raw: raw ?? EMPTY_RAW, epoch: this.epoch, seq: this.seq.get(id) ?? 0 };
   }
   private async readIfExists(file: string): Promise<string | null> {
     try { return await readFile(file, 'utf8'); } catch (e) { if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e; return null; }

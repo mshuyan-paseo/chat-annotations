@@ -1,4 +1,4 @@
-import { defineRpc, type RpcInput } from '@getpaseo/plugin';
+import { defineRpc, defineSubscription, type RpcInput } from '@getpaseo/plugin';
 import { z } from 'zod';
 const scopeSchema = z.object({ serverId: z.string().min(1), workspaceId: z.string().min(1), agentId: z.string().min(1) });
 const anchorSchema = z.object({ messageId: z.string().min(1), rowId: z.string(), start: z.number().int().nonnegative(), end: z.number().int().positive(), quote: z.string().min(1), prefix: z.string(), suffix: z.string() });
@@ -15,7 +15,25 @@ const requestSchema = z.discriminatedUnion('op', [
   z.object({ op: z.literal('clear'), scope: scopeSchema }),
 ]);
 export type MobileRequest = z.infer<typeof requestSchema>;
-export const mobileStateRpc = defineRpc({ name: 'mobile.annotations.state', input: requestSchema, output: z.object({ raw: z.string() }) });
+/**
+ * One consistent draft snapshot. `epoch` identifies the host storage instance
+ * (a daemon restart rotates it); `seq` increases monotonically per scope on
+ * every actual change, so clients can drop stale RPC responses and pushes that
+ * interleave out of order.
+ */
+const stateSnapshotSchema = z.object({ raw: z.string(), epoch: z.string(), seq: z.number().int().nonnegative() });
+export type MobileStateSnapshot = z.infer<typeof stateSnapshotSchema>;
+export const mobileStateRpc = defineRpc({ name: 'mobile.annotations.state', input: requestSchema, output: stateSnapshotSchema });
+/**
+ * Real-time draft watch: the host pushes the initial snapshot on subscribe and
+ * then one snapshot per actual change, so every client (phone, desktop, other
+ * browser windows) converges on the same unsent drafts without polling.
+ */
+export const annotationsStateSubscription = defineSubscription({
+  name: 'annotations.state.watch',
+  input: z.object({ scope: scopeSchema }),
+  event: stateSnapshotSchema,
+});
 
 /**
  * The renderer's console is not part of `paseo plugin logs`, so the native

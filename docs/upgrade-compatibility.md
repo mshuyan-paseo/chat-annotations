@@ -31,8 +31,8 @@ re-synced on plugin component renders only (no polling); a host-side prop
 reset that does not re-render the plugin row can temporarily hide the menu
 item until the next render.
 
-The manifest requires Paseo `>=0.20.3`, the release whose attachment contract
-was verified against the installed client and daemon:
+The manifest requires Paseo `>=0.21.3`, the release whose attachment and
+subscription contracts were verified against the installed client and daemon:
 
 - Running sessions accept an empty prompt when attachments are present; the
   send button and Enter both use the official submit path.
@@ -41,6 +41,12 @@ was verified against the installed client and daemon:
   pills in the composer and as attachment labels in chat history.
 - `composers({ agentId })` resolves the composer even when its tab is not
   focused, so selection menus outside the composer can attach.
+- `defineSubscription` / `server.handle` async subscription handlers and
+  `client.subscribe` carry the real-time draft watch (`annotations.state.watch`);
+  every platform reads and writes the host-persisted drafts through
+  `mobile.annotations.state`, whose snapshots carry `epoch`/`seq` so stale RPC
+  responses and pushes never roll state back. Browser localStorage persistence
+  is removed; unsent drafts sync across phone, desktop and browser windows.
 
 Web selection reading still uses DOM APIs (guarded, web-only file) because the
 SDK exposes no selected-text API; it relies on the stable `data-message-id` /

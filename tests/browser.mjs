@@ -104,8 +104,8 @@ try {
     await pill().waitFor({ state: 'detached' });
     assert.equal(await pill().count(), 0);
     assert.equal(await page.evaluate(() => window.fixture.attachmentCount('a1')), 0);
-    const stored = await page.evaluate(() => JSON.parse(localStorage.getItem('paseo.chat-annotations.v2')));
-    assert.deepEqual(stored.notes, []);
+    assert.deepEqual(await page.evaluate(() => window.fixture.serverNotes('a1')), [], 'the host drafts were cleared after the send');
+    assert.equal(await page.evaluate(() => localStorage.getItem('paseo.chat-annotations.v2')), null, 'the client no longer writes browser localStorage');
   });
   await check('annotation-only send keeps the empty body and uses the native send button', async () => {
     await annotate('m2', '第二个批注', '只有批注');
@@ -131,8 +131,7 @@ try {
     await page.waitForFunction(() => document.querySelectorAll('[data-ca-marker]').length === 0);
     await pill().waitFor({ state: 'detached' });
     assert.equal(await pill().count(), 0);
-    const stored = await page.evaluate(() => JSON.parse(localStorage.getItem('paseo.chat-annotations.v2')));
-    assert.deepEqual(stored.notes, []);
+    assert.deepEqual(await page.evaluate(() => window.fixture.serverNotes('a1')), [], 'the external removal cleared the host drafts');
   });
   await check('scopes stay isolated and drafts restore when switching back', async () => {
     await annotate('m1', '第一段原文', '隔离问题');
@@ -297,25 +296,15 @@ try {
     await page.waitForSelector('[data-ca-scope]');
     await page.waitForFunction(() => document.querySelectorAll('[data-ca-marker]').length === 1);
   });
-  await check('a full browser quota shows a Chinese hint and leaves the stored drafts unchanged', async () => {
-    const storedBefore = await page.evaluate(() => localStorage.getItem('paseo.chat-annotations.v2'));
-    await page.evaluate(() => {
-      const setItem = Storage.prototype.setItem;
-      window.__restoreSetItem = () => { Storage.prototype.setItem = setItem; };
-      Storage.prototype.setItem = function () {
-        throw new DOMException("Setting the value of 'paseo.chat-annotations.v2' exceeded the quota.", 'QuotaExceededError');
-      };
-    });
-    try {
-      await annotate('m2', '另一条消息', '配额不足时的问题');
-      await page.waitForFunction(() => document.querySelector('.ca-error')?.textContent);
-      assert.equal(await page.locator('.ca-error').textContent(),
-        '浏览器本地存储空间已满，这条批注没有保存。请删除不再需要的批注，或清理浏览器存储后重试。');
-      assert.equal(await page.locator('[data-ca-marker]').count(), 1, 'the unsaved draft gets no highlight');
-      assert.equal(await page.evaluate(() => localStorage.getItem('paseo.chat-annotations.v2')), storedBefore, 'nothing was written');
-    } finally {
-      await page.evaluate(() => window.__restoreSetItem());
-    }
+  await check('a failed host write shows the error and leaves the stored drafts unchanged', async () => {
+    const notesBefore = await page.evaluate(() => window.fixture.serverNotes('a1'));
+    await page.evaluate(() => window.fixture.failNextStorageWrite('s1', '主机存储空间已满，这条批注没有保存。请稍后重试。'));
+    await annotate('m2', '另一条消息', '写入失败时的问题');
+    await page.waitForFunction(() => document.querySelector('.ca-error')?.textContent);
+    assert.equal(await page.locator('.ca-error').textContent(), '主机存储空间已满，这条批注没有保存。请稍后重试。');
+    assert.equal(await page.locator('[data-ca-marker]').count(), 1, 'the unsaved draft gets no highlight');
+    assert.deepEqual(await page.evaluate(() => window.fixture.serverNotes('a1')), notesBefore, 'nothing was persisted on the host');
+    assert.equal(await page.evaluate(() => localStorage.getItem('paseo.chat-annotations.v2')), null, 'the client never falls back to browser localStorage');
     await page.getByRole('button', { name: '取消', exact: true }).click();
   });
   await check('dual host: B owns its selection; A never intercepts or receives B data', async () => {
@@ -344,9 +333,8 @@ try {
     assert.ok(itemsA[0].text.includes('复制前的问题'));
     assert.ok(!itemsA[0].text.includes('B主机的问题'));
     assert.equal(await page.locator('[data-host-panel="s1"]').getByRole('button', { name: '聊天批注', exact: true }).textContent(), '批注 · 1');
-    const stored = await page.evaluate(() => JSON.parse(localStorage.getItem('paseo.chat-annotations.v2')));
-    assert.equal(stored.notes.filter(n => n.serverId === 's2').length, 1);
-    assert.equal(stored.notes.filter(n => n.serverId === 's1').length, 1);
+    assert.equal(await page.evaluate(() => window.fixture.serverNotes('a1', 's2').length), 1);
+    assert.equal(await page.evaluate(() => window.fixture.serverNotes('a1', 's1').length), 1);
     // Marks render only for messages inside the scroll viewport (by design);
     // n1 is centered right now, so B's own marker must be present.
     await page.waitForFunction(() => !!document.querySelector('[data-ca-marker][aria-label="打开批注：B主机的问题"]'));
@@ -366,9 +354,8 @@ try {
     // Host B is untouched by A's write (same-window storage sync, no clobber).
     assert.equal(await page.evaluate(() => window.fixture.attachmentCount('a1', 's2')), 1);
     assert.equal(await page.locator('[data-host-panel="s2"]').getByRole('button', { name: '聊天批注', exact: true }).textContent(), '批注 · 1');
-    const stored = await page.evaluate(() => JSON.parse(localStorage.getItem('paseo.chat-annotations.v2')));
-    assert.equal(stored.notes.filter(n => n.serverId === 's1').length, 2);
-    assert.equal(stored.notes.filter(n => n.serverId === 's2').length, 1);
+    assert.equal(await page.evaluate(() => window.fixture.serverNotes('a1', 's1').length), 2);
+    assert.equal(await page.evaluate(() => window.fixture.serverNotes('a1', 's2').length), 1);
     await page.waitForFunction(() => !!document.querySelector('[data-ca-marker][aria-label="打开批注：A主机后续的问题"]'));
   });
   await mkdir('docs/evidence', { recursive: true });
@@ -388,6 +375,6 @@ try {
   await writeFile('docs/evidence/browser-results.json', JSON.stringify({ passed: count, pageErrors: errors, date: new Date().toISOString() }, null, 2));
 } catch (error) {
   console.error('Captured page errors:', errors);
-  console.log(await page.evaluate(() => ({ body: document.body.innerText.slice(-3000), data: localStorage.getItem('paseo.chat-annotations.v2'), calls: window.fixture?.calls, errors: [] })));
+  console.log(await page.evaluate(() => ({ body: document.body.innerText.slice(-3000), serverNotes: window.fixture?.serverNotes?.('a1'), clientLocalStorage: localStorage.getItem('paseo.chat-annotations.v2'), calls: window.fixture?.calls, errors: [] })));
   throw error;
 } finally { await browser.close(); await new Promise(resolve => server.close(resolve)); }

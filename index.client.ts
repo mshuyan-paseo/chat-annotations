@@ -1,13 +1,13 @@
 import { Platform } from 'react-native';
 import type { PluginClientContext } from '@getpaseo/plugin/client';
 import { ANNOTATION_SOURCE_ID, annotationSearchRpc, AttachmentSync } from './shared/attachment.ts';
-import { mobileStateRpc } from './shared/mobile-rpc.ts';
+import { annotationsStateSubscription, mobileStateRpc } from './shared/mobile-rpc.ts';
 import { SessionRegistry } from './client/sessions.ts';
 import { createInstanceId, type PluginRuntime } from './client/runtime.ts';
 import { createEditorController } from './client/editor-state.ts';
 import { createAnnotationPillItem } from './client/annotations.tsx';
 import { registerNativeSurfaces } from './client/native.tsx';
-import { createWebPersistence, startWebAnnotations } from './client/web.ts';
+import { startWebAnnotations } from './client/web.ts';
 
 export default function contribute(client: PluginClientContext) {
   // One fully isolated runtime per contribute instance: the desktop app may
@@ -15,9 +15,12 @@ export default function contribute(client: PluginClientContext) {
   const instanceId = createInstanceId();
   const sync = new AttachmentSync();
   const editor = createEditorController();
-  const registry = Platform.OS === 'web'
-    ? new SessionRegistry('web', undefined, createWebPersistence(instanceId))
-    : new SessionRegistry('native', request => client.rpc(mobileStateRpc, request));
+  // Every platform reads and writes the host-persisted drafts through the same
+  // RPC, and receives remote changes through the same host subscription.
+  const registry = new SessionRegistry(
+    request => client.rpc(mobileStateRpc, request),
+    (scope, onEvent) => client.subscribe(annotationsStateSubscription, { scope }, onEvent),
+  );
   const runtime: PluginRuntime = { instanceId, client, registry, sync, editor };
   const removers = [
     client.addAttachmentSource({

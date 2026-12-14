@@ -74,6 +74,7 @@ export const useToast = () => ({
 export const copyText = async () => {};
 export const ComposerPill = ({ label, title, onPress }) => <button aria-label={title ?? label} onClick={onPress}>{label}</button>;
 export const defineRpc = contract => contract;
+export const defineSubscription = contract => contract;
 export const PluginAttachmentSearchPayloadSchema = { safeParse: value => ({ success: true, data: value }) };
 
 // ---- composer double with official attachment semantics ----
@@ -106,10 +107,26 @@ export function composerFor(agentId) {
 export const useComposers = selector => { useRevision(); return [composerFor(selector.agentId ?? 'a1')]; };
 export const useAgent = (id, selector) => selector({ workspaceId: 'w1' });
 
-// ---- mobile storage RPC double ----
+// ---- mobile storage RPC + watch double ----
+const EMPTY_RAW = JSON.stringify({ version: 2, notes: [], batchIds: {}, attachmentRevisions: {} });
 let raw = null;
 const store = new AnnotationStore({ read: () => raw, write: value => { raw = value; } });
 const scope = { serverId: 's1', workspaceId: 'w1', agentId: 'a1' };
+const epoch = 'native-test-epoch';
+let seq = 0;
+const watchers = new Set();
+const snapshot = () => ({ raw: raw ?? EMPTY_RAW, epoch, seq });
+function applyOp(request) {
+  const previous = raw;
+  if (request.op === 'add') store.add(scope, request.anchor, request.question);
+  if (request.op === 'update') store.update(scope, request.id, request.revision, request.question);
+  if (request.op === 'remove') store.remove(scope, request.id, request.revision);
+  if (request.op === 'clear') store.clear(scope);
+  if (raw !== previous) { seq++; const next = snapshot(); for (const watcher of [...watchers]) watcher(next); }
+  return snapshot();
+}
+// Another device writing through the same host: the change arrives purely as a push.
+window.nativeRemoteOp = request => applyOp(request);
 window.nativeOps = [];
 // Diagnostics the client forwarded to the host: reasons only, never selected text.
 window.nativeDiagnostics = [];
@@ -139,11 +156,16 @@ export const client = {
     if (contract.name === 'chat-annotations.search') return { items: [] };
     if (contract.name === 'mobile.annotations.diagnostic') { window.nativeDiagnostics.push(request); return { ok: true }; }
     window.nativeOps.push(request.op);
-    if (request.op === 'add') store.add(scope, request.anchor, request.question);
-    if (request.op === 'update') store.update(scope, request.id, request.revision, request.question);
-    if (request.op === 'remove') store.remove(scope, request.id, request.revision);
-    if (request.op === 'clear') store.clear(scope);
-    return { raw: raw ?? JSON.stringify({ version: 2, notes: [], batchIds: {}, attachmentRevisions: {} }) };
+    return applyOp(request);
+  },
+  subscribe(contract, input, onEvent) {
+    if (contract.name !== 'annotations.state.watch') throw new Error('unexpected subscription ' + contract.name);
+    watchers.add(onEvent);
+    onEvent(snapshot());
+    const handle = () => { watchers.delete(onEvent); };
+    handle.ready = Promise.resolve();
+    handle.release = async () => { handle(); };
+    return handle;
   },
   addAttachmentSource(source) { window.attachmentSource = source; return () => {}; },
   addComposerPillItem(item) { pillItems.push(item); emit(); return () => { const i = pillItems.indexOf(item); if (i >= 0) pillItems.splice(i, 1); emit(); }; },
@@ -304,6 +326,19 @@ try {
     await page.waitForFunction(() => window.nativeOps.includes('clear'));
     assert.equal(await page.evaluate(() => window.nativeAttachmentCount()), 0);
   });
+  await check('a remote device add arrives as a push: pill and attachment appear without any local RPC', async () => {
+    const opsBefore = await page.evaluate(() => window.nativeOps.length);
+    await page.evaluate(() => window.nativeRemoteOp({ op: 'add', scope: { serverId: 's1', workspaceId: 'w1', agentId: 'a1' }, anchor: { messageId: 'm1', rowId: '', start: 0, end: 3, quote: '第一段', prefix: '', suffix: '' }, question: '另一台设备的问题' }));
+    await pillOf(page).waitFor({ state: 'visible' });
+    assert.equal(await page.evaluate(() => window.nativeAttachmentCount()), 1);
+    assert.ok((await page.evaluate(() => window.nativeAttachmentItems()))[0].text.includes('另一台设备的问题'));
+    assert.equal(await page.evaluate(() => window.nativeOps.length), opsBefore, 'the update arrived through the subscription, not a local RPC');
+  });
+  await check('a remote device clear removes the local attachment and pill', async () => {
+    await page.evaluate(() => window.nativeRemoteOp({ op: 'clear', scope: { serverId: 's1', workspaceId: 'w1', agentId: 'a1' } }));
+    await pillOf(page).waitFor({ state: 'hidden' });
+    assert.equal(await page.evaluate(() => window.nativeAttachmentCount()), 0);
+  });
   await check('manual fallback screen creates an annotation without any selection', async () => {
     await page.getByRole('textbox', { name: '手动批注引用内容' }).fill('手动粘贴的引用');
     await page.getByRole('button', { name: '选择会话 a1' }).click();
@@ -402,7 +437,7 @@ try {
     assert.deepEqual(await broken.page.evaluate(() => window.nativeDiagnostics), [{ reason: 'selection-menu-unavailable', detail: 'native props rejected' }]);
   });
   await broken.page.close();
-  console.log(`PASS native React lifecycle: ${count} checks (streaming skip, selection menu present/absent/broken, official attachment sync, manager, external removal, manual fallback)`);
+  console.log(`PASS native React lifecycle: ${count} checks (streaming skip, selection menu present/absent/broken, official attachment sync, manager, external removal, remote device push/clear, manual fallback)`);
 } catch (error) {
   console.error('Page errors captured above; native ops:', error.message);
   throw error;
