@@ -344,7 +344,7 @@ try {
     const pillA = page.locator('[data-host-panel="s1"]').getByRole('button', { name: '聊天批注', exact: true });
     await page.waitForFunction(() => document.querySelector('[data-host-panel="s1"] button[aria-label="聊天批注"]')?.textContent === '批注 · 2');
     assert.equal(await pillA.textContent(), '批注 · 2');
-    await page.waitForFunction(() => window.fixture.attachmentCount('a1', 's1') === 1);
+    await page.waitForFunction(() => window.fixture.attachmentCount('a1', 's1') === 1 && window.fixture.attachmentItems('a1', 's1')[0]?.text.includes('A主机后续的问题'));
     const itemsA = await page.evaluate(() => window.fixture.attachmentItems('a1', 's1'));
     assert.ok(itemsA[0].text.includes('A主机后续的问题'));
     assert.ok(itemsA[0].text.includes('复制前的问题'));
