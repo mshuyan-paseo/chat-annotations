@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -15,16 +15,43 @@ const anchor = { messageId: 'm1', rowId: '', start: 0, end: 2, quote: '原文', 
 
 type Handler = (input: any, context?: any) => any;
 function setup(storage?: MobileStorage) {
-  const handlers = new Map<string, Handler>(), warnings: string[] = [];
-  contribute({ handle(contract: { name: string }, handler: Handler) { handlers.set(contract.name, handler); } } as unknown as Parameters<typeof contribute>[0],
+  const handlers = new Map<string, Handler>(), hooks = new Map<string, Handler>(), warnings: string[] = [];
+  contribute({
+    handle(contract: { name: string }, handler: Handler) { handlers.set(contract.name, handler); },
+    addHook(name: string, handler: Handler) { hooks.set(name, handler); },
+  } as unknown as Parameters<typeof contribute>[0],
     { warn: message => warnings.push(message) }, storage);
-  return { handlers, warnings };
+  return { handlers, hooks, warnings };
 }
 async function withFolder(run: (folder: string) => Promise<void>) {
   const folder = await mkdtemp(join(tmpdir(), 'paseo-server-'));
   try { await run(folder); } finally { await rm(folder, { recursive: true, force: true }); }
 }
 const flush = () => new Promise(resolve => setImmediate(resolve));
+const agentScope = (agentId: string) => ({ ...scope, agentId });
+const draftName = (agentId: string) => `${createHash('sha256').update(scopeKey(agentScope(agentId))).digest('hex')}.v2.json`;
+const seedDraft = (storage: MobileStorage, agentId: string, question = `草稿-${agentId}`) =>
+  storage.action({ op: 'add', scope: agentScope(agentId), anchor, question });
+async function waitUntil(condition: () => boolean | Promise<boolean>, message: string) {
+  const deadline = Date.now() + 2000;
+  while (!(await condition())) {
+    if (Date.now() > deadline) assert.fail(message);
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+}
+/** Real filesystem behavior, with cleanup calls recorded so tests can prove they ran. */
+class TrackingStorage extends MobileStorage {
+  readonly forgotten: string[] = [];
+  sweepRuns = 0;
+  override forgetAgent(agentId: string): Promise<number> {
+    this.forgotten.push(agentId);
+    return super.forgetAgent(agentId);
+  }
+  override forgetAgents(isGone: (agentId: string) => boolean): Promise<number> {
+    this.sweepRuns++;
+    return super.forgetAgents(isGone);
+  }
+}
 
 test('the host registers mobile state, the state watch, attachment search and diagnostics', () => {
   const { handlers } = setup();
@@ -124,4 +151,99 @@ test('a corrupt draft refuses the subscription with the storage error', async ()
     signal: controller.signal,
   }), (error: Error) => /恢复|损坏/.test(error.message));
   assert.equal(events.length, 0);
+}));
+test('agent.archive.after forgets the archived agent draft and leaves other drafts intact', async () => withFolder(async folder => {
+  const storage = new TrackingStorage(folder);
+  await seedDraft(storage, 'archived');
+  await seedDraft(storage, 'kept');
+  const { hooks, warnings } = setup(storage);
+  const hook = hooks.get('agent.archive.after');
+  assert.equal(typeof hook, 'function', 'the archive hook is registered');
+  await hook!({ agent: { id: 'archived' }, archivedAt: '2026-01-01T00:00:00.000Z' });
+  assert.deepEqual(storage.forgotten, ['archived'], 'the hook forwards the archived agent id');
+  assert.deepEqual((await readdir(folder)).sort(), [draftName('kept')], 'only the archived agent file is removed');
+  const archived = JSON.parse((await storage.action({ op: 'read', scope: agentScope('archived') })).raw);
+  const kept = JSON.parse((await storage.action({ op: 'read', scope: agentScope('kept') })).raw);
+  assert.deepEqual(archived.notes, []);
+  assert.deepEqual(kept.notes.map((note: { question: string }) => note.question), ['草稿-kept']);
+  assert.deepEqual(warnings, []);
+}));
+test('the first state RPC sweeps drafts across pages, keeps live drafts and only runs once', async () => withFolder(async folder => {
+  const storage = new TrackingStorage(folder);
+  for (const agentId of ['live-1', 'live-2', 'gone-1', 'gone-2']) await seedDraft(storage, agentId);
+  const pageCalls: any[] = [];
+  const list = async (options: any) => {
+    pageCalls.push(options);
+    if (pageCalls.length === 1) {
+      return { entries: [{ agent: { id: 'live-1' } }], pageInfo: { hasMore: true, nextCursor: 'page-2', prevCursor: null } };
+    }
+    return { entries: [{ agent: { id: 'live-2' } }], pageInfo: { hasMore: false, nextCursor: null, prevCursor: 'page-1' } };
+  };
+  const { handlers } = setup(storage);
+  const handler = handlers.get(mobileStateRpc.name)!;
+  await handler({ op: 'read', scope }, { paseo: { agents: { list } } });
+  await waitUntil(async () => {
+    const names = await readdir(folder);
+    return !names.includes(draftName('gone-1')) && !names.includes(draftName('gone-2'));
+  }, 'the paginated sweep should remove only stale drafts');
+  assert.deepEqual((await readdir(folder)).sort(), [draftName('live-1'), draftName('live-2')].sort());
+  assert.deepEqual(pageCalls.map(call => call.page), [{ limit: 200 }, { limit: 200, cursor: 'page-2' }]);
+  assert.deepEqual(pageCalls.map(call => call.filter), [{ includeBackground: true }, { includeBackground: true }]);
+  assert.equal(storage.sweepRuns, 1);
+  await handler({ op: 'read', scope }, { paseo: { agents: { list } } });
+  await flush();
+  assert.equal(pageCalls.length, 2, 'a second RPC must not list agents again');
+  assert.equal(storage.sweepRuns, 1, 'the sweep stays single-flight for the plugin run');
+}));
+test('a failed sweep warns, keeps drafts and retries on a later state RPC', async () => withFolder(async folder => {
+  const storage = new TrackingStorage(folder);
+  await seedDraft(storage, 'gone');
+  let listCalls = 0;
+  const list = async () => {
+    listCalls++;
+    if (listCalls === 1) throw new Error('host offline');
+    return { entries: [], pageInfo: { hasMore: false, nextCursor: null, prevCursor: null } };
+  };
+  const { handlers, warnings } = setup(storage);
+  const handler = handlers.get(mobileStateRpc.name)!;
+  await handler({ op: 'read', scope }, { paseo: { agents: { list } } });
+  await waitUntil(() => warnings.length === 1, 'the first failure must be logged');
+  assert.match(warnings[0], /host offline/);
+  assert.deepEqual(await readdir(folder), [draftName('gone')], 'a failed walk removes nothing');
+  await handler({ op: 'read', scope }, { paseo: { agents: { list } } });
+  await waitUntil(async () => !(await readdir(folder)).includes(draftName('gone')), 'the later RPC must retry the sweep');
+  assert.equal(listCalls, 2);
+  assert.equal(storage.sweepRuns, 1);
+  assert.equal(warnings.length, 1);
+}));
+test('an incomplete 50-page agent walk removes no drafts', async () => withFolder(async folder => {
+  const storage = new TrackingStorage(folder);
+  await seedDraft(storage, 'gone');
+  let listCalls = 0;
+  const list = async () => {
+    listCalls++;
+    return { entries: [{ agent: { id: `live-${listCalls}` } }], pageInfo: { hasMore: true, nextCursor: `cursor-${listCalls}`, prevCursor: null } };
+  };
+  const { handlers } = setup(storage);
+  await handlers.get(mobileStateRpc.name)!({ op: 'read', scope }, { paseo: { agents: { list } } });
+  await waitUntil(() => listCalls === 50, 'the sweep must stop at the page cap');
+  await flush();
+  assert.equal(listCalls, 50);
+  assert.equal(storage.sweepRuns, 0, 'an incomplete walk must not start deleting');
+  assert.deepEqual(await readdir(folder), [draftName('gone')]);
+}));
+test('a page claiming more without a cursor is treated as incomplete', async () => withFolder(async folder => {
+  const storage = new TrackingStorage(folder);
+  await seedDraft(storage, 'gone');
+  let listCalls = 0;
+  const list = async () => {
+    listCalls++;
+    return { entries: [{ agent: { id: 'live-1' } }], pageInfo: { hasMore: true, nextCursor: null, prevCursor: null } };
+  };
+  const { handlers } = setup(storage);
+  await handlers.get(mobileStateRpc.name)!({ op: 'read', scope }, { paseo: { agents: { list } } });
+  await waitUntil(() => listCalls === 1, 'the first page must be requested');
+  await flush();
+  assert.equal(storage.sweepRuns, 0);
+  assert.deepEqual(await readdir(folder), [draftName('gone')]);
 }));

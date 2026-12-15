@@ -4,7 +4,7 @@ import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { MobileStorage } from '../server/mobile-storage.ts';
+import { MobileStorage, draftOwnerAgentIds } from '../server/mobile-storage.ts';
 import { scopeKey } from '../shared/model.ts';
 import type { MobileStateSnapshot } from '../shared/mobile-rpc.ts';
 const scope = { serverId: 's1', workspaceId: 'w1', agentId: 'a1' };
@@ -13,6 +13,18 @@ const key = createHash('sha256').update(scopeKey(scope)).digest('hex');
 const v1State = { version: 1, sent: [{ id: 'n1', ...scope, anchor, question: '旧已发送', revision: 1, order: 1, createdAt: 1, updatedAt: 1 }], notes: [{ id: 'n2', ...scope, anchor, question: '旧草稿', revision: 1, order: 2, createdAt: 1, updatedAt: 1 }] };
 const v2Draft = { version: 2, notes: [{ id: 'n3', ...scope, anchor, question: '已有草稿', revision: 1, order: 1, createdAt: 1, updatedAt: 1 }], batchIds: { [scopeKey(scope)]: 'b1' }, attachmentRevisions: { [scopeKey(scope)]: 1 } };
 const parse = (snapshot: MobileStateSnapshot) => JSON.parse(snapshot.raw);
+const keyFor = (agentId: string) => createHash('sha256').update(scopeKey({ ...scope, agentId })).digest('hex');
+const ownerNote = (agentId: string, index: number) => ({
+  id: `n-${index}`, serverId: scope.serverId, workspaceId: scope.workspaceId, agentId,
+  anchor, question: '草稿', revision: 1, order: index + 1, createdAt: 1, updatedAt: 1,
+});
+const ownersDraft = (agentIds: string[]) => JSON.stringify({
+  version: 2, notes: agentIds.map(ownerNote), batchIds: {}, attachmentRevisions: {},
+});
+const legacyOwnersDraft = (agentIds: string[]) => JSON.stringify({
+  version: 1, notes: agentIds.map(ownerNote), batches: [],
+});
+const sorted = (values: Iterable<string>) => [...values].sort();
 test('mobile writes are serialized, persisted, scoped and revisions guard conflicts', async () => {
   const folder = await mkdtemp(join(tmpdir(), 'paseo-mobile-'));
   try {
@@ -259,4 +271,63 @@ test('watch on a corrupt draft rejects ready instead of delivering a broken snap
   await assert.rejects(watch.ready, (error: Error) => /恢复|损坏/.test(error.message));
   assert.equal(events.length, 0);
   watch.unsubscribe();
+}));
+test('draftOwnerAgentIds reads v2 notes, encoded scope maps and legacy ledgers', () => {
+  const encoded = (agentId: string) => [scope.serverId, scope.workspaceId, agentId].map(encodeURIComponent).join(':');
+  const v2 = JSON.stringify({
+    version: 2,
+    notes: [{ agentId: 'plain' }, { agentId: 'with space' }, { agentId: '' }, null, { agentId: 7 }],
+    batchIds: { [encoded('batch agent')]: 'b1' },
+    attachmentRevisions: { [encoded('revision:agent')]: 1, 's1:w1:%E0%A4%A': 1, 's1:w1:': 1 },
+  });
+  assert.deepEqual(sorted(draftOwnerAgentIds(v2)), sorted(['plain', 'with space', 'batch agent', 'revision:agent']));
+  const legacy = JSON.stringify({ version: 1, notes: [{ agentId: 'legacy-note' }], batches: [{ agentId: 'legacy-batch' }] });
+  assert.deepEqual(sorted(draftOwnerAgentIds(legacy)), sorted(['legacy-note', 'legacy-batch']));
+  for (const raw of ['{broken', 'null', '[]', '"text"', JSON.stringify({ version: 2, notes: [], batchIds: {}, attachmentRevisions: {} })]) {
+    assert.equal(draftOwnerAgentIds(raw).size, 0, raw);
+  }
+});
+test('forgetAgent removes v2 and legacy drafts but preserves co-owned, corrupt, ownerless and non-hash files', async () => withFolder(async folder => {
+  const gone = 'gone-agent';
+  const coName = `${keyFor('coowner-file')}.v2.json`;
+  const corruptName = `${keyFor('corrupt-file')}.v2.json`;
+  const ownerlessName = `${keyFor('ownerless-file')}.v2.json`;
+  const nonHash = 'not-a-draft.json';
+  await writeFile(join(folder, `${keyFor(gone)}.v2.json`), ownersDraft([gone]), 'utf8');
+  await writeFile(join(folder, `${keyFor(gone)}.json`), legacyOwnersDraft([gone]), 'utf8');
+  await writeFile(join(folder, coName), ownersDraft([gone, 'live-agent']), 'utf8');
+  await writeFile(join(folder, corruptName), '{broken', 'utf8');
+  await writeFile(join(folder, ownerlessName), JSON.stringify({ version: 2, notes: [], batchIds: {}, attachmentRevisions: {} }), 'utf8');
+  await writeFile(join(folder, nonHash), ownersDraft([gone]), 'utf8');
+  const store = new MobileStorage(folder);
+  assert.equal(await store.forgetAgent(gone), 2);
+  assert.deepEqual((await readdir(folder)).sort(), [coName, corruptName, ownerlessName, nonHash].sort());
+  assert.equal(await readFile(join(folder, corruptName), 'utf8'), '{broken', 'a corrupt file is never touched');
+}));
+test('forgetAgents removes a multi-owner draft only when every owner is gone', async () => withFolder(async folder => {
+  const allGoneName = `${keyFor('all-gone-file')}.v2.json`;
+  const mixedName = `${keyFor('mixed-file')}.v2.json`;
+  await writeFile(join(folder, allGoneName), ownersDraft(['gone-a', 'gone-b']), 'utf8');
+  await writeFile(join(folder, mixedName), ownersDraft(['gone-a', 'live-agent']), 'utf8');
+  const store = new MobileStorage(folder);
+  assert.equal(await store.forgetAgents(agentId => agentId.startsWith('gone-')), 1);
+  assert.deepEqual(await readdir(folder), [mixedName]);
+}));
+test('forgetAgent treats a missing storage folder as already clean', async () => withFolder(async folder => {
+  const missing = join(folder, 'missing');
+  const store = new MobileStorage(missing);
+  assert.equal(await store.forgetAgent('gone-agent'), 0);
+  assert.equal(await store.forgetAgents(() => true), 0);
+  await assert.rejects(readdir(missing), (error: NodeJS.ErrnoException) => error.code === 'ENOENT');
+}));
+test('forgetAgent serializes with queued draft actions', async () => withFolder(async folder => {
+  const store = new MobileStorage(folder);
+  const goneScope = { ...scope, agentId: 'queued-gone' };
+  const added = store.action({ op: 'add', scope: goneScope, anchor, question: '排队写入' });
+  const forgotten = store.forgetAgent('queued-gone');
+  const readAfter = store.action({ op: 'read', scope: goneScope });
+  assert.equal((await added).seq, 1, 'the queued write runs before the cleanup');
+  assert.equal(await forgotten, 1, 'the cleanup sees the queued write');
+  assert.deepEqual(parse(await readAfter).notes, [], 'the queued read runs after the cleanup');
+  assert.deepEqual(await readdir(folder), []);
 }));

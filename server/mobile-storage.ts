@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdir, readFile, writeFile, rename, unlink } from 'node:fs/promises';
+import { mkdir, readdir, readFile, writeFile, rename, unlink } from 'node:fs/promises';
 import { join } from 'node:path';
 import { homedir } from 'node:os';
 import { AnnotationStore } from '../shared/store.ts';
@@ -7,6 +7,35 @@ import { scopeKey, type Scope } from '../shared/model.ts';
 import type { MobileRequest, MobileStateSnapshot } from '../shared/mobile-rpc.ts';
 
 const EMPTY_RAW = JSON.stringify({ version: 2, notes: [], batchIds: {}, attachmentRevisions: {} });
+
+/**
+ * The agents a stored draft belongs to: v2 drafts carry them in notes and in the scope keys of
+ * `batchIds` / `attachmentRevisions` (`serverId:workspaceId:agentId`); v0.1.x ledgers in notes and
+ * batches. An unparseable or ownerless file yields an empty set and is never removed.
+ */
+export function draftOwnerAgentIds(raw: string): Set<string> {
+  const owners = new Set<string>();
+  let parsed: unknown;
+  try { parsed = JSON.parse(raw); } catch { return owners; }
+  if (typeof parsed !== 'object' || parsed === null) return owners;
+  const record = parsed as Record<string, unknown>;
+  for (const list of [record.notes, record.batches]) {
+    if (!Array.isArray(list)) continue;
+    for (const item of list) {
+      const agentId = (item as { agentId?: unknown } | null)?.agentId;
+      if (typeof agentId === 'string' && agentId) owners.add(agentId);
+    }
+  }
+  for (const map of [record.batchIds, record.attachmentRevisions]) {
+    if (typeof map !== 'object' || map === null || Array.isArray(map)) continue;
+    for (const key of Object.keys(map)) {
+      const last = key.split(':').at(-1);
+      if (!last) continue;
+      try { owners.add(decodeURIComponent(last)); } catch { /* malformed key: ignore */ }
+    }
+  }
+  return owners;
+}
 
 export class MobileStorage {
   /** One epoch per storage instance (daemon/plugin lifetime); a restart rotates it so clients accept the seq reset. */
@@ -89,6 +118,32 @@ export class MobileStorage {
     }
     return { raw: raw ?? EMPTY_RAW, epoch: this.epoch, seq: this.seq.get(id) ?? 0 };
   }
+  /**
+   * Removes the stored drafts (v2 and legacy v0.1.x files) whose owning agents ALL match
+   * `isGone`, e.g. archived or deleted sessions. Runs inside the serial queue, so it never races a
+   * draft write; returns the number of removed files.
+   */
+  forgetAgents(isGone: (agentId: string) => boolean): Promise<number> {
+    const work = async () => {
+      let names: string[];
+      try { names = await readdir(this.folder); } catch (e) { if ((e as NodeJS.ErrnoException).code === 'ENOENT') return 0; throw e; }
+      let removed = 0;
+      for (const name of names) {
+        if (!/^[0-9a-f]{64}(?:\.v2)?\.json$/.test(name)) continue;
+        const file = join(this.folder, name);
+        const raw = await this.readIfExists(file).catch(() => null);
+        if (raw === null) continue;
+        const owners = draftOwnerAgentIds(raw);
+        if (owners.size === 0 || ![...owners].every(isGone)) continue;
+        try { await unlink(file); removed++; } catch (e) { if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e; }
+      }
+      return removed;
+    };
+    const result = this.queue.then(work, work);
+    this.queue = result.catch(() => {});
+    return result;
+  }
+  forgetAgent(agentId: string): Promise<number> { return this.forgetAgents(id => id === agentId); }
   private async readIfExists(file: string): Promise<string | null> {
     try { return await readFile(file, 'utf8'); } catch (e) { if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e; return null; }
   }
