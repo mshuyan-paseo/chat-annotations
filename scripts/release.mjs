@@ -67,12 +67,20 @@ function runWorkspaceChecks() {
   if (scripts.typecheck) runNpmScript('typecheck');
   if (scripts['build:check']) runNpmScript('build:check');
   if (scripts.test) runNpmScript('test');
-  // The browser/native UI gate needs a real browser and is opt-in so a release
-  // on a headless machine still runs the deterministic gates.
+  // The real-browser/native UI suites are the only automated coverage of the
+  // web selection layer, so verify:ui is a default release gate. Skipping it
+  // requires an explicit CA_SKIP_UI_GATE=1, warns loudly on the console, and is
+  // recorded in the release commit and tag message.
+  let uiGateSkipped = false;
   if (scripts['verify:ui']) {
-    if (process.env.CA_UI_GATE === '1') runNpmScript('verify:ui');
-    else console.log('[release] skipping verify:ui (set CA_UI_GATE=1 to run browser/native UI E2E)');
+    if (process.env.CA_SKIP_UI_GATE === '1') {
+      uiGateSkipped = true;
+      console.warn('[release] *** WARNING: verify:ui SKIPPED (CA_SKIP_UI_GATE=1) — browser/native UI E2E did NOT run for this release. ***');
+    } else {
+      runNpmScript('verify:ui');
+    }
   }
+  return { uiGateSkipped };
 }
 
 function requireObject(value, label) {
@@ -230,9 +238,11 @@ function release(input) {
   }
   if (version === current) throw new Error('This version is already in package.json without a matching release tag');
 
-  runWorkspaceChecks();
+  const { uiGateSkipped } = runWorkspaceChecks();
   const tree = createTree(base, edits);
-  const message = 'Release ' + tag;
+  const message = 'Release ' + tag + (uiGateSkipped
+    ? '\n\nverify:ui SKIPPED (CA_SKIP_UI_GATE=1): browser/native UI E2E did not run for this release.'
+    : '');
   const commit = git(['commit-tree', tree, '-p', base, '-m', message]);
   git(['diff', '--check', base, commit]);
   const tagger = git(['var', 'GIT_COMMITTER_IDENT']);

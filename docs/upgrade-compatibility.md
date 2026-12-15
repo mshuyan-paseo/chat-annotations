@@ -59,9 +59,10 @@ to "no annotation menu" rather than misattributing quotes.
 `npm run verify:ui` runs both real-browser suites: `test:browser` (desktop web
 selection, annotation, attachment and teardown) and `test:native-ui` (native
 React lifecycle with a host double). `node scripts/release.mjs` runs the
-deterministic gates (`typecheck`, `build:check`, `test`) always, and runs this
-gate only when `CA_UI_GATE=1` is set; without it the release prints
-`[release] skipping verify:ui (set CA_UI_GATE=1 to run browser/native UI E2E)`.
+deterministic gates (`typecheck`, `build:check`, `test`) and then `verify:ui`
+by default. Only an explicit `CA_SKIP_UI_GATE=1` skips the UI gate; the skip
+prints a loud console warning and is recorded in the release commit and tag
+message (`verify:ui SKIPPED (CA_SKIP_UI_GATE=1)`).
 
 The suites start headless Chromium; `CA_BROWSER_CHANNEL` pins an explicit
 Playwright channel, otherwise the bundled Chromium is used with a fallback to

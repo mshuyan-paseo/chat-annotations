@@ -18,6 +18,9 @@ function fixture(t, options = {}) {
     rmSync(cwd, { recursive: true });
   });
   const env = { ...process.env, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: join(cwd, '.git', 'empty-global') };
+  // The UI gate default must not depend on the ambient environment.
+  delete env.CA_SKIP_UI_GATE;
+  if (options.env) Object.assign(env, options.env);
   const git = (...args) => {
     const p = spawnSync('git', args, { cwd, env, encoding: 'utf8' });
     assert.equal(p.status, 0, p.stderr || p.error?.message);
@@ -175,4 +178,42 @@ test('completes release when typecheck, build:check and test scripts pass', (t) 
   assert.equal(result.status, 0, result.stderr);
   assert.equal(read('package.json').version, '0.2.4');
   assert.equal(git('tag', '--list'), 'v0.2.4');
+});
+
+const passingScripts = {
+  typecheck: 'node -e "process.exit(0)"',
+  'build:check': 'node -e "process.exit(0)"',
+  test: 'node -e "process.exit(0)"',
+};
+
+test('verify:ui is a default release gate and blocks the release when it fails', (t) => {
+  const { run, unchanged } = fixture(t, {
+    scripts: { ...passingScripts, 'verify:ui': 'node -e "process.exit(1)"' },
+  });
+  const result = run('patch');
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /verify:ui failed/);
+  unchanged();
+});
+
+test('a passing verify:ui runs by default without any opt-in environment', (t) => {
+  const { run, git } = fixture(t, {
+    scripts: { ...passingScripts, 'verify:ui': 'node -e "console.log(\'UI-GATE-RAN\')"' },
+  });
+  const result = run('patch');
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /UI-GATE-RAN/);
+  assert.equal(git('tag', '--list'), 'v0.2.4');
+});
+
+test('CA_SKIP_UI_GATE=1 skips verify:ui with a loud warning and records the skip in the commit and tag', (t) => {
+  const { run, git } = fixture(t, {
+    scripts: { ...passingScripts, 'verify:ui': 'node -e "process.exit(1)"' },
+    env: { CA_SKIP_UI_GATE: '1' },
+  });
+  const result = run('patch');
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stderr, /WARNING: verify:ui SKIPPED/);
+  assert.match(git('log', '-1', '--format=%B'), /verify:ui SKIPPED \(CA_SKIP_UI_GATE=1\)/);
+  assert.match(git('cat-file', 'tag', 'v0.2.4'), /verify:ui SKIPPED \(CA_SKIP_UI_GATE=1\)/);
 });
