@@ -31,16 +31,30 @@ function AgentPanel({ agentId }) {
   controls.toggleMessage = () => setMounted(v => !v);
   // A block above the messages: toggling it moves every message without touching them.
   controls.toggleSpacer = () => setSpacer(v => !v);
+  const row1 = mounted && <div data-history-row-id="r1"><article data-message-id="m1" data-testid="assistant-message"><p>这里是第一段原文。这里有重复内容，接着还是重复内容。</p><p>第二段包含 <strong>跨格式选择</strong> 的文本。</p></article></div>;
+  const row2 = <div data-history-row-id="r2"><article data-message-id="m2" data-testid="assistant-message"><p>另一条消息，供第二个批注使用。</p></article></div>;
+  const row3 = <div data-history-row-id="r3"><article data-message-id="m3" data-testid="assistant-message"><p>公式前的文本<span className="katex"><span className="katex-mathml">HIDDEN_MATHML</span><span className="katex-html" aria-hidden="true">VISIBLE_MATH</span></span>公式后的文本</p></article></div>;
+  // A long lead before the quoted words, so the lead can be rewritten without touching the 32 characters an anchor keeps as context.
+  const row4 = <div data-history-row-id="r4"><article data-message-id="m4" data-testid="assistant-message"><p>这一段是结论之前的铺垫文字，用来把正文撑开一些，使引用位置前面有足够多的内容：被引用的关键结论，后面还有一句结尾。</p></article></div>;
+  const rows = <>{row1}{row2}{row3}{row4}</>;
+  // Scroll-anchor variants for the DOM degradation regressions. The default
+  // renders exactly the original data-testid container; the others exercise the
+  // union selector, the nested-match filter, a shared split ancestor and a
+  // completely missing anchor.
+  const variant = controls.scrollVariant ?? 'testid';
+  const scroll = variant === 'id-only'
+    ? <div id="agent-chat-scroll-web-dom-scroll">{rows}</div>
+    : variant === 'nested'
+      ? <div data-testid="agent-chat-scroll"><div id="agent-chat-scroll-web-dom-virtualized">{rows}</div></div>
+      : variant === 'split'
+        ? <><div data-testid="agent-chat-scroll">{row1}{row2}</div><div data-testid="agent-chat-scroll">{row3}{row4}</div></>
+        : variant === 'none'
+          ? <div>{rows}</div>
+          : <div data-testid="agent-chat-scroll">{rows}</div>;
   return <main data-host-panel="s1">
     <h1>聊天批注测试会话</h1>
     {spacer && <div data-spacer="true" style={{ height: 120 }} />}
-    <div data-testid="agent-chat-scroll">
-      {mounted && <div data-history-row-id="r1"><article data-message-id="m1" data-testid="assistant-message"><p>这里是第一段原文。这里有重复内容，接着还是重复内容。</p><p>第二段包含 <strong>跨格式选择</strong> 的文本。</p></article></div>}
-      <div data-history-row-id="r2"><article data-message-id="m2" data-testid="assistant-message"><p>另一条消息，供第二个批注使用。</p></article></div>
-      <div data-history-row-id="r3"><article data-message-id="m3" data-testid="assistant-message"><p>公式前的文本<span className="katex"><span className="katex-mathml">HIDDEN_MATHML</span><span className="katex-html" aria-hidden="true">VISIBLE_MATH</span></span>公式后的文本</p></article></div>
-      {/* A long lead before the quoted words, so the lead can be rewritten without touching the 32 characters an anchor keeps as context. */}
-      <div data-history-row-id="r4"><article data-message-id="m4" data-testid="assistant-message"><p>这一段是结论之前的铺垫文字，用来把正文撑开一些，使引用位置前面有足够多的内容：被引用的关键结论，后面还有一句结尾。</p></article></div>
-    </div>
+    {scroll}
     <Composer agentId={agentId} />
   </main>;
 }
@@ -60,7 +74,12 @@ function App() {
   const [agent, setAgent] = useState('a1');
   const [hostB, setHostB] = useState(false);
   const [panelOpen, setPanelOpen] = useState(true);
+  const [epoch, setEpoch] = useState(0);
   controls.switchAgent = setAgent;
+  // Remount the panel so the pill re-runs tagComposerPane against the current
+  // scroll-anchor variant (a DOM attribute change alone never re-tags).
+  controls.remountPanel = () => setEpoch(v => v + 1);
+  controls.setScrollVariant = variant => { controls.scrollVariant = variant; };
   // Closing the whole agent tab (not switching to another one) is the path that
   // used to leave the selection layer observing the document for a draft whose
   // pane no longer exists.
@@ -72,7 +91,7 @@ function App() {
     setHostB(true);
   };
   return <>
-    {panelOpen && <AgentPanel key={agent} agentId={agent} />}
+    {panelOpen && <AgentPanel key={`${agent}-${epoch}`} agentId={agent} />}
     {hostB && <HostBPanel />}
   </>;
 }

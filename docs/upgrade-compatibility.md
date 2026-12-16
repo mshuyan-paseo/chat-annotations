@@ -31,7 +31,8 @@ re-synced on plugin component renders only (no polling); a host-side prop
 reset that does not re-render the plugin row can temporarily hide the menu
 item until the next render.
 
-The manifest requires Paseo `>=0.21.2`, the release whose attachment and
+The manifest requires Paseo `>=0.21.4` (the cross-platform floor:
+min(PC 0.21.5, iOS 0.21.4)); the SDK is aligned to `0.21.5`. The attachment and
 subscription contracts were verified against the installed client and daemon:
 
 - Running sessions accept an empty prompt when attachments are present; the
@@ -54,15 +55,46 @@ SDK exposes no selected-text API; it relies on the stable `data-message-id` /
 If a future client changes those attributes, selection attribution degrades
 to "no annotation menu" rather than misattributing quotes.
 
+## Web anchor hardening and diagnostics
+
+Pane tagging uses the union selector
+`[data-testid="agent-chat-scroll"], #agent-chat-scroll-web-dom-scroll,
+#agent-chat-scroll-web-dom-virtualized` and filters matches nested inside
+another match, so one pane counts once even when the host renders both an
+outer testid container and an inner id container. Walking up from the
+composer, a single match tags that ancestor; several matches (split panes
+sharing an ancestor) only downgrade to a unique independent region that
+contains this composer and exactly one chat area and is not owned by another
+instance — otherwise the pane stays untagged.
+
+Anchored quotes survive streaming/re-layout drift through a four-level safe
+fallback: (1) the original offset with quote+prefix+suffix, (2) a unique
+full-context match anywhere in the message, (3) a unique quote+prefix or
+quote+suffix match (each side requires its saved context to be non-empty),
+(4) the quote occurring exactly once in the whole message. A repeated quote
+whose contexts all drifted is never mis-marked.
+
+When no anchor matches (`chat-scroll-missing`) or attribution stays ambiguous
+(`chat-scroll-ambiguous`), the client reports once per reason per instance
+through `web.annotations.diagnostic`
+(`{ reason, selectorCount, detail }` — structural facts only, never selected
+text or message content). The host writes a Chinese warning into
+`paseo plugin logs chat-annotations`. The manual-quote fallback stays
+available regardless.
+
 ## UI verification gate
 
-`npm run verify:ui` runs both real-browser suites: `test:browser` (desktop web
-selection, annotation, attachment and teardown) and `test:native-ui` (native
-React lifecycle with a host double). `node scripts/release.mjs` runs the
-deterministic gates (`typecheck`, `build:check`, `test`) and then `verify:ui`
-by default. Only an explicit `CA_SKIP_UI_GATE=1` skips the UI gate; the skip
-prints a loud console warning and is recorded in the release commit and tag
-message (`verify:ui SKIPPED (CA_SKIP_UI_GATE=1)`).
+`npm test` now runs `test:unit` (the original `node --experimental-strip-types
+--test tests/*.test.ts` suite) AND `verify:ui`, so every default test run
+executes the real-browser gates. `npm run verify:ui` runs both real-browser
+suites: `test:browser` (desktop web selection, annotation, attachment,
+teardown, the four-level anchor drift regressions and the anchor-union /
+diagnostic regressions) and `test:native-ui` (native React lifecycle with a
+host double). `node scripts/release.mjs` runs the deterministic gates
+(`typecheck`, `build:check`, `test`) and then `verify:ui` by default. Only an
+explicit `CA_SKIP_UI_GATE=1` skips the UI gate; the skip prints a loud console
+warning and is recorded in the release commit and tag message
+(`verify:ui SKIPPED (CA_SKIP_UI_GATE=1)`).
 
 The suites start headless Chromium; `CA_BROWSER_CHANNEL` pins an explicit
 Playwright channel, otherwise the bundled Chromium is used with a fallback to
@@ -77,8 +109,8 @@ Run these steps after any Paseo upgrade:
 1. Update `@getpaseo/plugin` in `package.json` to the installed client version.
 2. Run `npm install`.
 3. Run `npm run typecheck`.
-4. Run `npm test`.
-5. Run `npm run verify:ui` (browser and native UI E2E).
+4. Run `npm test` (unit suite plus the real browser and native UI gates).
+5. Optionally run `npm run verify:ui` alone to re-run just the UI E2E suites.
 6. Reinstall/reload the plugin through the master-controlled release flow.
 7. On desktop Web and Electron, verify selection → annotation → attachment →
    send (with and without body text), external attachment removal, and reload
@@ -90,3 +122,6 @@ Run these steps after any Paseo upgrade:
    an upgrade, check the plugin log for the one-shot degradation warning and
    inspect `client/native-selection-menu.ts` against the new client's private
    shapes; the fallback entries must keep working regardless.
+9. On desktop Web, check `paseo plugin logs chat-annotations` after a host
+   upgrade: a `Web 端诊断` warning means the chat scroll anchors changed;
+   verify the union selector in `client/web.ts` against the new DOM.

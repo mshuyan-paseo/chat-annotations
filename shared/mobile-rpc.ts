@@ -47,3 +47,20 @@ export const mobileDiagnosticRpc = defineRpc({
   output: z.object({ ok: z.literal(true) }),
 });
 export type MobileDiagnostic = RpcInput<typeof mobileDiagnosticRpc>;
+
+/**
+ * Web/desktop DOM-anchor degradation report. The renderer console never reaches
+ * `paseo plugin logs`, so the web selection layer forwards a structural report
+ * (reason code + anchor match count + a fixed structural detail) through this
+ * RPC. It must never carry selected text, message content or any user privacy.
+ */
+export const webDiagnosticRpc = defineRpc({
+  name: 'web.annotations.diagnostic',
+  input: z.object({
+    reason: z.enum(['chat-scroll-missing', 'chat-scroll-ambiguous']),
+    selectorCount: z.number().int().nonnegative(),
+    detail: z.string().max(200),
+  }),
+  output: z.object({ ok: z.literal(true) }),
+});
+export type WebDiagnostic = RpcInput<typeof webDiagnosticRpc>;

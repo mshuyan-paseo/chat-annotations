@@ -13,6 +13,8 @@ export const controls = window.fixture = {
   // every scan of a composer's attachment list (reconcile/push) is counted.
   attachmentScans: 0,
   storageOps: [],
+  // Web DOM-anchor degradation reports forwarded through webDiagnosticRpc.
+  webDiagnostics: [],
 };
 window.__toastErrors = [];
 window.__copied = null;
@@ -181,6 +183,10 @@ async function runOp(server, hostId, request) {
 function enqueue(server, work) { const result = server.queue.then(work, work); server.queue = result.catch(() => {}); return result; }
 function hostRpc(hostId, contract, request) {
   if (contract.name === 'chat-annotations.search') return Promise.resolve({ items: [] });
+  if (contract.name === 'web.annotations.diagnostic') {
+    controls.webDiagnostics.push({ hostId, ...request });
+    return Promise.resolve({ ok: true });
+  }
   if (contract.name === 'mobile.annotations.state') {
     const server = serverFor(hostId);
     return enqueue(server, () => runOp(server, hostId, request));

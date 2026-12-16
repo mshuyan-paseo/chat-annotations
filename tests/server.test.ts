@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import contribute from '../index.server.ts';
 import { annotationSearchRpc } from '../shared/attachment.ts';
-import { annotationsStateSubscription, mobileDiagnosticRpc, mobileStateRpc, type MobileStateSnapshot } from '../shared/mobile-rpc.ts';
+import { annotationsStateSubscription, mobileDiagnosticRpc, mobileStateRpc, webDiagnosticRpc, type MobileStateSnapshot } from '../shared/mobile-rpc.ts';
 import { MobileStorage } from '../server/mobile-storage.ts';
 import { scopeKey } from '../shared/model.ts';
 
@@ -55,7 +55,7 @@ class TrackingStorage extends MobileStorage {
 
 test('the host registers mobile state, the state watch, attachment search and diagnostics', () => {
   const { handlers } = setup();
-  assert.deepEqual([...handlers.keys()].sort(), [annotationSearchRpc.name, annotationsStateSubscription.name, mobileDiagnosticRpc.name, mobileStateRpc.name].sort());
+  assert.deepEqual([...handlers.keys()].sort(), [annotationSearchRpc.name, annotationsStateSubscription.name, mobileDiagnosticRpc.name, mobileStateRpc.name, webDiagnosticRpc.name].sort());
 });
 test('a degradation report from the phone is written to the host log as-is', async () => {
   const { handlers, warnings } = setup();
@@ -64,6 +64,22 @@ test('a degradation report from the phone is written to the host log as-is', asy
   assert.ok(warnings[0].startsWith('[chat-annotations]'), warnings[0]);
   assert.ok(warnings[0].includes('native props rejected'), 'the failure text is what makes the report useful');
   assert.ok(!warnings[0].includes('\n'), 'one log line per report');
+});
+test('a web anchor degradation report is written to the host log as a structural warning', async () => {
+  const { handlers, warnings } = setup();
+  for (const reason of ['chat-scroll-missing', 'chat-scroll-ambiguous'] as const) {
+    assert.deepEqual(await handlers.get(webDiagnosticRpc.name)!({ reason, selectorCount: reason === 'chat-scroll-missing' ? 0 : 2, detail: 'structural detail only' }), { ok: true });
+  }
+  assert.equal(warnings.length, 2);
+  for (const warning of warnings) {
+    assert.ok(warning.startsWith('[chat-annotations]'), warning);
+    assert.ok(warning.includes('Web 端诊断'), warning);
+    assert.ok(!warning.includes('\n'), 'one log line per report');
+  }
+  assert.ok(warnings[0].includes('chat-scroll-missing'));
+  assert.ok(warnings[0].includes('锚点匹配数 0'));
+  assert.ok(warnings[1].includes('chat-scroll-ambiguous'));
+  assert.ok(warnings[1].includes('锚点匹配数 2'));
 });
 test('the state RPC returns raw, epoch and seq', async () => withFolder(async folder => {
   const storage = new MobileStorage(folder);

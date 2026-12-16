@@ -13,7 +13,8 @@
     "shared/"
   ],
   "scripts": {
-    "test": "node --experimental-strip-types --test tests/*.test.ts",
+    "test": "npm run test:unit && npm run verify:ui",
+    "test:unit": "node --experimental-strip-types --test tests/*.test.ts",
     "typecheck": "tsc --noEmit",
     "build:check": "node scripts/check-host-compile.mjs && node scripts/check-ui-contract.mjs",
     "test:browser": "node tests/browser.mjs",
@@ -21,7 +22,7 @@
     "verify:ui": "npm run test:browser && npm run test:native-ui"
   },
   "devDependencies": {
-    "@getpaseo/plugin": "0.21.4",
+    "@getpaseo/plugin": "0.21.5",
     "@types/node": "^24.0.0",
     "@types/react": "~19.2.0",
     "esbuild": "0.28.2",

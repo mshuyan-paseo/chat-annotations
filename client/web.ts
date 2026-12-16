@@ -33,6 +33,13 @@ import {
  * `lib="dom"`, which Paseo forbids in plugin bundles that also run on native.
  */
 const OWN = '[data-ca-owned]';
+/**
+ * Chat scroll-area anchors as a union: the host renders the scroll container
+ * with a data-testid and/or one of two stable ids, and a host upgrade may drop
+ * any single marker. Nested matches (an inner id inside an outer testid) are
+ * filtered by `chatScrollRegions` so one pane never counts as two.
+ */
+export const CHAT_SCROLL_SELECTOR = '[data-testid="agent-chat-scroll"], #agent-chat-scroll-web-dom-scroll, #agent-chat-scroll-web-dom-virtualized';
 /** Mirrors Paseo 0.20.3's own rendered-text extraction: hidden KaTeX MathML and
  * aria-hidden presentation never enter quotes; single-line KaTeX spans are
  * tolerated by clamping selection endpoints to the nearest visible text. */
@@ -46,6 +53,45 @@ function cssOf(element: DomElement) {
 }
 function currentSelection(): DomSelection | null { return domGlobals.getSelection?.() ?? null; }
 
+/** CHAT_SCROLL_SELECTOR matches inside `el`, excluding descendants of another match. */
+function chatScrollRegions(el: DomElement): DomElement[] {
+  const all = Array.from(el.querySelectorAll<DomElement>(CHAT_SCROLL_SELECTOR));
+  return all.filter(node => !all.some(other => other !== node && other.contains(node)));
+}
+
+/** Whether another instance owns the region itself, an ancestor below the shared one, or a pane inside it. */
+function foreignOwner(region: DomElement, ancestor: DomElement, ownerId: string): boolean {
+  for (let el: DomElement | null = region; el && el !== ancestor; el = el.parentElement) {
+    const owner = el.dataset.caOwner;
+    if (owner && owner !== ownerId) return true;
+  }
+  for (const el of Array.from(region.querySelectorAll<DomElement>('[data-ca-owner]'))) {
+    if (el.dataset.caOwner !== ownerId) return true;
+  }
+  return false;
+}
+
+/**
+ * Inside a shared ancestor holding several chat scroll areas: the unique
+ * independent region that contains both this composer and exactly one chat
+ * area and is not occupied by another owner. Zero or several candidates mean
+ * the pane cannot be determined safely — never tag another instance's pane.
+ */
+function independentPane(ancestor: DomElement, composer: DomElement, chats: DomElement[], ownerId: string): DomElement | undefined {
+  const candidates = new Set<DomElement>();
+  for (const chat of chats) {
+    // Lowest common ancestor of the composer and this chat region.
+    let walk: DomElement | null = chat;
+    while (walk && !walk.contains(composer)) walk = walk.parentElement;
+    const region = walk;
+    if (!region || region === ancestor) continue;
+    if (chats.filter(other => region.contains(other)).length !== 1) continue;
+    if (foreignOwner(region, ancestor, ownerId)) continue;
+    candidates.add(region);
+  }
+  return candidates.size === 1 ? [...candidates][0] : undefined;
+}
+
 /**
  * Tags the agent pane that contains both the chat scroll area and this pill's
  * composer, so a selection in a message row can be attributed to the exact
@@ -58,26 +104,41 @@ function currentSelection(): DomSelection | null { return domGlobals.getSelectio
  * MutationObserver and capture-phase scroll listener alive for drafts nobody
  * can see any more.
  */
-export function tagComposerPane(node: unknown, scope: Scope, ownerId: string, onTagged?: () => void): () => void {
+export function tagComposerPane(
+  node: unknown,
+  scope: Scope,
+  ownerId: string,
+  onTagged?: () => void,
+  onDiagnostic?: (reason: 'chat-scroll-missing' | 'chat-scroll-ambiguous', selectorCount: number, detail: string) => void,
+): () => void {
   if (Platform.OS !== 'web' || !domGlobals.document || !isDomElement(node)) return () => {};
-  for (let el: DomElement | null = node; el; el = el.parentElement) {
-    const chats = el.querySelectorAll('[data-testid="agent-chat-scroll"]');
-    if (chats.length === 1) {
-      const serialized = JSON.stringify(scope);
-      el.dataset.caScope = serialized;
-      el.dataset.caOwner = ownerId;
+  const tag = (el: DomElement): (() => void) => {
+    const serialized = JSON.stringify(scope);
+    el.dataset.caScope = serialized;
+    el.dataset.caOwner = ownerId;
+    onTagged?.();
+    let cleaned = false;
+    return () => {
+      if (cleaned) return;
+      cleaned = true;
+      if (el?.dataset.caOwner !== ownerId || el.dataset.caScope !== serialized) return;
+      delete el.dataset.caScope; delete el.dataset.caOwner;
       onTagged?.();
-      let cleaned = false;
-      return () => {
-        if (cleaned) return;
-        cleaned = true;
-        if (el?.dataset.caOwner !== ownerId || el.dataset.caScope !== serialized) return;
-        delete el.dataset.caScope; delete el.dataset.caOwner;
-        onTagged?.();
-      };
+    };
+  };
+  for (let el: DomElement | null = node; el; el = el.parentElement) {
+    const chats = chatScrollRegions(el);
+    if (chats.length === 1) return tag(el);
+    if (chats.length > 1) {
+      // A shared ancestor (split panes): tagging it would attribute every pane's
+      // selections to this instance. Downgrade only to a unique independent region.
+      const candidate = independentPane(el, node, chats, ownerId);
+      if (candidate) return tag(candidate);
+      onDiagnostic?.('chat-scroll-ambiguous', chats.length, `shared ancestor holds ${chats.length} chat scroll regions; no unique independent pane contains this composer`);
+      return () => {};
     }
-    if (chats.length > 1) return () => {};
   }
+  onDiagnostic?.('chat-scroll-missing', 0, 'no chat scroll region matches the composer pane selectors');
   return () => {};
 }
 
@@ -123,12 +184,32 @@ function rangeAt(root: DomElement, start: number, end: number): DomRange | undef
 }
 function anchoredRange(root: DomElement, a: Anchor): DomRange | undefined {
   const text = textOf(root);
-  const matches = (start: number) => text.slice(start, start + a.quote.length) === a.quote &&
-    text.slice(Math.max(0, start - a.prefix.length), start) === a.prefix && text.slice(start + a.quote.length, start + a.quote.length + a.suffix.length) === a.suffix;
-  if (matches(a.start)) return rangeAt(root, a.start, a.start + a.quote.length);
-  const found: number[] = [];
-  for (let i = text.indexOf(a.quote); i >= 0; i = text.indexOf(a.quote, i + 1)) if (matches(i)) found.push(i);
-  if (found.length === 1) return rangeAt(root, found[0], found[0] + a.quote.length);
+  const quoteLen = a.quote.length;
+  const at = (start: number) => rangeAt(root, start, start + quoteLen);
+  const fullContext = (start: number) => text.slice(start, start + quoteLen) === a.quote &&
+    text.slice(Math.max(0, start - a.prefix.length), start) === a.prefix &&
+    text.slice(start + quoteLen, start + quoteLen + a.suffix.length) === a.suffix;
+  // Level 1: the original offset still carries quote + prefix + suffix exactly.
+  if (fullContext(a.start)) return at(a.start);
+  const occurrences: number[] = [];
+  for (let i = text.indexOf(a.quote); i >= 0; i = text.indexOf(a.quote, i + 1)) occurrences.push(i);
+  // Level 2: exactly one position in the whole text carries the full context.
+  const full = occurrences.filter(fullContext);
+  if (full.length === 1) return at(full[0]);
+  // Level 3: one-sided context drift. A unique quote+prefix hit tolerates a
+  // rewritten suffix; a unique quote+suffix hit tolerates a rewritten prefix.
+  // Each side requires its saved context to be non-empty and the hit unique.
+  if (a.prefix) {
+    const withPrefix = occurrences.filter(i => text.slice(Math.max(0, i - a.prefix.length), i) === a.prefix);
+    if (withPrefix.length === 1) return at(withPrefix[0]);
+  }
+  if (a.suffix) {
+    const withSuffix = occurrences.filter(i => text.slice(i + quoteLen, i + quoteLen + a.suffix.length) === a.suffix);
+    if (withSuffix.length === 1) return at(withSuffix[0]);
+  }
+  // Level 4: the quote itself occurs exactly once in the whole text.
+  if (occurrences.length === 1) return at(occurrences[0]);
+  // A repeated quote whose contexts all drifted: give up rather than mis-mark.
 }
 /** Scope plus owning instance id read from the pane tag; untagged panes have no owner. */
 function taggedScope(el: DomElement): { scope: Scope; owner: string } | undefined {

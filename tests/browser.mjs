@@ -318,6 +318,183 @@ try {
     await page.waitForSelector('[data-ca-scope]');
     await page.waitForFunction(() => document.querySelectorAll('[data-ca-marker]').length === 1);
   });
+  // ---- Streaming/re-layout drift: the four-level safe anchor fallback ----
+  // State here: exactly one stored draft (m2 “复制前的问题”), fresh DOM. Every
+  // case below restores that state before the next one runs.
+  const quoteBandOf = quote => page.evaluate(quote => {
+    const message = document.querySelector('[data-message-id="m4"]');
+    const node = message.querySelector('p').firstChild;
+    const start = node.data.indexOf(quote);
+    if (start < 0) return null;
+    const range = document.createRange(); range.setStart(node, start); range.setEnd(node, start + quote.length);
+    const box = rect => ({ left: rect.left, top: rect.top, right: rect.right, bottom: rect.bottom });
+    const band = message.getBoundingClientRect();
+    return {
+      quoted: [...range.getClientRects()].map(box),
+      highlights: [...document.querySelectorAll('.ca-highlight')].map(el => el.getBoundingClientRect())
+        .filter(rect => rect.top >= band.top - 1 && rect.bottom <= band.bottom + 1).map(box),
+    };
+  }, quote);
+  const sameRects = (a, b) => a.length === b.length && a.every((r, i) => ['left', 'top', 'right'].every(side => Math.abs(r[side] - b[i][side]) <= 1) && Math.abs(r.bottom - b[i].bottom) <= 3);
+  const twoFrames = () => page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  const restoreOneDraft = async () => {
+    await page.reload();
+    await page.waitForSelector('[data-ca-scope]');
+    await page.waitForFunction(() => document.querySelectorAll('[data-ca-marker]').length === 1);
+  };
+  await check('drift: a rewritten lead (broken prefix) keeps the highlight and marker of a unique quote', async () => {
+    const quote = '被引用的关键结论';
+    await annotate('m4', quote, '前缀漂移的问题');
+    const marker = page.locator('[data-ca-marker][aria-label="打开批注：前缀漂移的问题"]');
+    await marker.waitFor({ state: 'visible' });
+    // Replace the whole lead: the saved 32-char prefix no longer matches, the suffix survives.
+    await page.evaluate(() => {
+      const node = document.querySelector('[data-message-id="m4"] p').firstChild;
+      node.data = '全新的开头铺垫文字，长短与原来不同：' + node.data.slice(node.data.indexOf('被引用的关键结论'));
+    });
+    await twoFrames();
+    const band = await quoteBandOf(quote);
+    assert.ok(band && band.quoted.length > 0, 'the quote still exists');
+    assert.ok(sameRects(band.highlights, band.quoted), `the highlight follows the quote after the prefix drift: ${JSON.stringify(band)}`);
+    assert.equal(await marker.count(), 1, 'the draft keeps its marker');
+    await marker.click();
+    await page.getByRole('button', { name: '删除', exact: true }).click();
+    await page.waitForFunction(() => document.querySelectorAll('[data-ca-marker]').length === 1);
+    await restoreOneDraft();
+  });
+  await check('drift: a rewritten tail (broken suffix) keeps the highlight and marker of a unique quote', async () => {
+    const quote = '被引用的关键结论';
+    await annotate('m4', quote, '后缀漂移的问题');
+    const marker = page.locator('[data-ca-marker][aria-label="打开批注：后缀漂移的问题"]');
+    await marker.waitFor({ state: 'visible' });
+    // Replace everything after the quote: the saved suffix no longer matches, the prefix survives.
+    await page.evaluate(() => {
+      const node = document.querySelector('[data-message-id="m4"] p').firstChild;
+      const end = node.data.indexOf('被引用的关键结论') + '被引用的关键结论'.length;
+      node.data = node.data.slice(0, end) + '，结尾换成了完全不同的一句话。';
+    });
+    await twoFrames();
+    const band = await quoteBandOf(quote);
+    assert.ok(band && band.quoted.length > 0);
+    assert.ok(sameRects(band.highlights, band.quoted), `the highlight follows the quote after the suffix drift: ${JSON.stringify(band)}`);
+    assert.equal(await marker.count(), 1);
+    await marker.click();
+    await page.getByRole('button', { name: '删除', exact: true }).click();
+    await page.waitForFunction(() => document.querySelectorAll('[data-ca-marker]').length === 1);
+    await restoreOneDraft();
+  });
+  await check('drift: a unique quote survives both contexts being rewritten', async () => {
+    const quote = '被引用的关键结论';
+    await annotate('m4', quote, '前后文漂移的问题');
+    const marker = page.locator('[data-ca-marker][aria-label="打开批注：前后文漂移的问题"]');
+    await marker.waitFor({ state: 'visible' });
+    await page.evaluate(() => {
+      const node = document.querySelector('[data-message-id="m4"] p').firstChild;
+      node.data = '新的开头。被引用的关键结论，新的结尾。';
+    });
+    await twoFrames();
+    const band = await quoteBandOf(quote);
+    assert.ok(band && band.quoted.length > 0);
+    assert.ok(sameRects(band.highlights, band.quoted), `the unique quote is found without any context: ${JSON.stringify(band)}`);
+    assert.equal(await marker.count(), 1);
+    await marker.click();
+    await page.getByRole('button', { name: '删除', exact: true }).click();
+    await page.waitForFunction(() => document.querySelectorAll('[data-ca-marker]').length === 1);
+    await restoreOneDraft();
+  });
+  await check('drift: a repeated quote with both contexts rewritten is never mis-marked', async () => {
+    await annotate('m1', '重复内容', '重复引文漂移的问题', 0);
+    const marker = page.locator('[data-ca-marker][aria-label="打开批注：重复引文漂移的问题"]');
+    await marker.waitFor({ state: 'visible' });
+    // Rewrite the whole paragraph: both occurrences keep the quote but lose the
+    // saved prefix AND suffix, so no level may anchor either of them.
+    await page.evaluate(() => {
+      const node = document.querySelector('[data-message-id="m1"] p').firstChild;
+      node.data = '开头甲改写。这里有重复内容，中间乙改写。还是重复内容（结尾改写）';
+    });
+    await twoFrames();
+    assert.equal(await marker.count(), 0, 'the unanchorable draft loses its marker instead of jumping');
+    assert.equal(await page.locator('[data-ca-marker]').count(), 1, 'the other draft keeps its own marker');
+    const m1Highlights = await page.evaluate(() => {
+      const band = document.querySelector('[data-message-id="m1"]').getBoundingClientRect();
+      return [...document.querySelectorAll('.ca-highlight')].filter(el => {
+        const r = el.getBoundingClientRect();
+        return r.top >= band.top - 1 && r.bottom <= band.bottom + 1;
+      }).length;
+    });
+    assert.equal(m1Highlights, 0, 'no highlight is drawn into the drifted message');
+    assert.equal(await page.evaluate(() => window.fixture.serverNotes('a1').length), 2, 'the draft itself stays stored');
+    // No marker to click: delete through the pill manager, which must keep working.
+    await pill().click();
+    await page.getByRole('button', { name: '调整批注：重复引文漂移的问题' }).click();
+    await page.getByRole('button', { name: '删除批注', exact: true }).click();
+    await page.waitForFunction(() => window.fixture.serverNotes('a1').length === 1);
+    await restoreOneDraft();
+  });
+  await check('anchor union: an id-only scroll container still tags the pane and annotates', async () => {
+    await page.evaluate(() => { window.fixture.setScrollVariant('id-only'); window.fixture.remountPanel(); });
+    await page.waitForSelector('[data-host-panel="s1"][data-ca-scope]');
+    assert.equal(await page.locator('[data-testid="agent-chat-scroll"]').count(), 0, 'the testid marker is really gone');
+    await annotate('m4', '被引用的关键结论', 'id锚点的问题');
+    await page.locator('[data-ca-marker][aria-label="打开批注：id锚点的问题"]').waitFor({ state: 'visible' });
+    await page.waitForFunction(() => window.fixture.attachmentItems('a1')[0]?.text.includes('id锚点的问题'));
+    await page.locator('[data-ca-marker][aria-label="打开批注：id锚点的问题"]').click();
+    await page.getByRole('button', { name: '删除', exact: true }).click();
+    await page.waitForFunction(() => document.querySelectorAll('[data-ca-marker]').length === 1);
+  });
+  await check('anchor union: nested testid+id matches count as one pane, not two', async () => {
+    await page.evaluate(() => { window.fixture.setScrollVariant('nested'); window.fixture.remountPanel(); });
+    await page.waitForSelector('[data-host-panel="s1"][data-ca-scope]');
+    assert.equal(await page.locator('[data-host-panel="s1"][data-ca-scope]').count(), 1, 'the pane itself carries exactly one tag despite two nested matches');
+    assert.equal(await page.locator('[data-host-panel="s1"] [data-ca-scope]').count(), 0, 'no second tag nested inside the pane');
+    await page.waitForFunction(() => document.querySelectorAll('[data-ca-marker]').length === 1);
+    await annotate('m4', '被引用的关键结论', '嵌套锚点的问题');
+    await page.locator('[data-ca-marker][aria-label="打开批注：嵌套锚点的问题"]').waitFor({ state: 'visible' });
+    await page.locator('[data-ca-marker][aria-label="打开批注：嵌套锚点的问题"]').click();
+    await page.getByRole('button', { name: '删除', exact: true }).click();
+    await page.waitForFunction(() => document.querySelectorAll('[data-ca-marker]').length === 1);
+  });
+  await check('split panes: a shared ancestor is never tagged; one ambiguous diagnostic without user text', async () => {
+    await page.evaluate(() => { window.fixture.setScrollVariant('split'); window.fixture.remountPanel(); });
+    await page.waitForFunction(() => window.fixture.webDiagnostics.some(d => d.reason === 'chat-scroll-ambiguous'));
+    // The untagging is synchronous, but the marks layer clears stale markers on
+    // its next frame: wait for that frame before asserting the invariant.
+    await page.waitForFunction(() => !document.querySelector('[data-host-panel="s1"][data-ca-scope]') && document.querySelectorAll('[data-ca-marker]').length === 0);
+    assert.equal(await page.locator('[data-host-panel="s1"][data-ca-scope]').count(), 0, 'the shared ancestor must not be tagged');
+    assert.equal(await page.locator('[data-ca-marker]').count(), 0, 'no draft is drawn into an unattributed pane');
+    const reports = await page.evaluate(() => window.fixture.webDiagnostics.filter(d => d.reason === 'chat-scroll-ambiguous'));
+    assert.equal(reports.length, 1);
+    assert.equal(reports[0].selectorCount, 2);
+    assert.deepEqual(Object.keys(reports[0]).sort(), ['detail', 'hostId', 'reason', 'selectorCount']);
+    assert.ok(!/[\u4e00-\u9fff]/.test(reports[0].detail), 'the detail carries no user text');
+    // A second remount must not report again: one report per reason per instance.
+    await page.evaluate(() => window.fixture.remountPanel());
+    await page.waitForTimeout(300);
+    assert.equal(await page.evaluate(() => window.fixture.webDiagnostics.filter(d => d.reason === 'chat-scroll-ambiguous').length), 1);
+  });
+  await check('missing anchor: one structural diagnostic, manual fallback intact, then restore', async () => {
+    await page.evaluate(() => { window.fixture.setScrollVariant('none'); window.fixture.remountPanel(); });
+    await page.waitForFunction(() => window.fixture.webDiagnostics.some(d => d.reason === 'chat-scroll-missing'));
+    await page.evaluate(() => window.fixture.remountPanel());
+    await page.waitForTimeout(300);
+    const reports = await page.evaluate(() => window.fixture.webDiagnostics.filter(d => d.reason === 'chat-scroll-missing'));
+    assert.equal(reports.length, 1, 'one report per reason per instance');
+    assert.equal(reports[0].selectorCount, 0);
+    assert.deepEqual(Object.keys(reports[0]).sort(), ['detail', 'hostId', 'reason', 'selectorCount']);
+    assert.ok(!/[\u4e00-\u9fff]/.test(reports[0].detail), 'the detail carries no user text');
+    assert.equal(await page.locator('[data-host-panel="s1"][data-ca-scope]').count(), 0);
+    assert.equal(await page.evaluate(() => window.fixture.webDiagnostics.length), 2, 'exactly the two structural reports so far');
+    // The manual-quote fallback stays reachable through the pill manager.
+    await pill().click();
+    await page.getByRole('button', { name: '手动引用', exact: true }).click();
+    await page.getByRole('textbox', { name: '手动批注引用内容' }).waitFor({ state: 'visible' });
+    await page.getByRole('button', { name: '调整批注：复制前的问题' }).click();
+    await page.getByRole('button', { name: '取消', exact: true }).click();
+    // Restore the default anchor and the one-draft state for the remaining checks.
+    await page.evaluate(() => { window.fixture.setScrollVariant('testid'); window.fixture.remountPanel(); });
+    await page.waitForSelector('[data-host-panel="s1"][data-ca-scope]');
+    await restoreOneDraft();
+  });
   await check('a failed host write shows the error and leaves the stored drafts unchanged', async () => {
     const notesBefore = await page.evaluate(() => window.fixture.serverNotes('a1'));
     await page.evaluate(() => window.fixture.failNextStorageWrite('s1', '主机存储空间已满，这条批注没有保存。请稍后重试。'));

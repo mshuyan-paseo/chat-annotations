@@ -62,7 +62,7 @@ export function createAnnotationPillItem(runtime: PluginRuntime) {
       // The pane may outlive this pill (a hidden tab, a remount): remove only
       // this instance's tag on unmount so a draft cannot keep the DOM-wide
       // observer and scroll capture alive after the tab is gone.
-      return tagComposerPane(paneRef.current, scope, runtime.instanceId, runtime.onPaneTagged);
+      return tagComposerPane(paneRef.current, scope, runtime.instanceId, runtime.onPaneTagged, runtime.reportWebDiagnostic);
       // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [props.host.id, props.workspaceId, props.agentId, runtime.instanceId]);
     const drafts = session.store.drafts(scope);

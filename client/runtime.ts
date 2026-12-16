@@ -1,5 +1,6 @@
 import type { PluginClientContext } from '@getpaseo/plugin/client';
 import type { AttachmentSync } from '../shared/attachment.ts';
+import type { WebDiagnostic } from '../shared/mobile-rpc.ts';
 import type { EditorController } from './editor-state.ts';
 import type { SessionRegistry } from './sessions.ts';
 
@@ -27,6 +28,12 @@ export interface PluginRuntime {
    * keybinding stays inert instead of opening an empty editor.
    */
   annotateSelection?: () => boolean;
+  /**
+   * Web-only: report a DOM-anchor degradation to the host plugin log. The
+   * implementation reports each reason at most once per instance; reports
+   * carry structural facts only, never selected text or message content.
+   */
+  reportWebDiagnostic?: (reason: WebDiagnostic['reason'], selectorCount: number, detail: string) => void;
 }
 
 let sequence = 0;

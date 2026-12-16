@@ -1,5 +1,5 @@
 import type { PluginHandlerContext, PluginServerContext } from '@getpaseo/plugin/server';
-import { annotationsStateSubscription, mobileDiagnosticRpc, mobileStateRpc } from './shared/mobile-rpc.ts';
+import { annotationsStateSubscription, mobileDiagnosticRpc, mobileStateRpc, webDiagnosticRpc } from './shared/mobile-rpc.ts';
 import { annotationSearchRpc } from './shared/attachment.ts';
 import { MobileStorage } from './server/mobile-storage.ts';
 
@@ -15,9 +15,11 @@ export default function contribute(server: PluginServerContext, log: { warn(mess
       const live = new Set<string>();
       let cursor: string | undefined;
       let complete = false;
-      // Archived sessions are hidden by default, so the list is exactly the live set. An
-      // incomplete walk removes nothing: either the 50-page cap was hit, or the host said
-      // there is another page but supplied no cursor to reach it.
+      // Archived sessions are expected to be hidden by default; the live set here relies
+      // primarily on the paginated list walking together with the `agent.archive.after`
+      // hook, not on an absolute host guarantee. An incomplete walk removes nothing:
+      // either the 50-page cap was hit, or the host said there is another page but
+      // supplied no cursor to reach it.
       for (let page = 0; page < 50; page++) {
         const result = await paseo.agents.list({ page: { limit: 200, ...(cursor ? { cursor } : {}) }, filter: { includeBackground: true } });
         for (const { agent } of result.entries) live.add(agent.id);
@@ -64,6 +66,16 @@ export default function contribute(server: PluginServerContext, log: { warn(mess
   // private selection surface is visible on the host.
   server.handle(mobileDiagnosticRpc, async report => {
     log.warn(`[chat-annotations] 手机端原生选区菜单不可用，已降级为消息批注按钮与手动引用（${report.reason}）：${report.detail}`);
+    return { ok: true as const };
+  });
+  // Web/desktop DOM-anchor degradation: the renderer console never reaches
+  // `paseo plugin logs`, so the selection layer forwards a structural report
+  // (reason + match count + fixed detail, never any user text).
+  server.handle(webDiagnosticRpc, async report => {
+    const reasonText = report.reason === 'chat-scroll-missing'
+      ? '未找到聊天滚动区锚点，选区批注已降级为手动引用'
+      : '聊天滚动区锚点不唯一，无法安全归属窗格，选区批注已降级为手动引用';
+    log.warn(`[chat-annotations] Web 端诊断（${report.reason}，锚点匹配数 ${report.selectorCount}）：${reasonText}；${report.detail}`);
     return { ok: true as const };
   });
   // The attachment picker stays empty: annotations are created from chat selections.

@@ -1,7 +1,7 @@
 import { Platform } from 'react-native';
 import type { PluginClientContext } from '@getpaseo/plugin/client';
 import { ANNOTATION_SOURCE_ID, annotationSearchRpc, AttachmentSync } from './shared/attachment.ts';
-import { annotationsStateSubscription, mobileStateRpc } from './shared/mobile-rpc.ts';
+import { annotationsStateSubscription, mobileStateRpc, webDiagnosticRpc } from './shared/mobile-rpc.ts';
 import { SessionRegistry } from './client/sessions.ts';
 import { createInstanceId, type PluginRuntime } from './client/runtime.ts';
 import { createEditorController } from './client/editor-state.ts';
@@ -30,7 +30,17 @@ export default function contribute(client: PluginClientContext) {
       return handle;
     },
   );
-  const runtime: PluginRuntime = { instanceId, client, registry, sync, editor };
+  // One report per reason per instance: a remounting pill must not spam the host
+  // log, and a failed report never breaks the annotation flow (manual fallback).
+  const reportedWebDiagnostics = new Set<string>();
+  const runtime: PluginRuntime = {
+    instanceId, client, registry, sync, editor,
+    reportWebDiagnostic: (reason, selectorCount, detail) => {
+      if (reportedWebDiagnostics.has(reason)) return;
+      reportedWebDiagnostics.add(reason);
+      void client.rpc(webDiagnosticRpc, { reason, selectorCount, detail }).catch(() => { /* diagnostics are best-effort */ });
+    },
+  };
   const removers = [
     client.addAttachmentSource({
       id: ANNOTATION_SOURCE_ID,
