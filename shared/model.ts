@@ -19,31 +19,54 @@ export function scopeKey(scope: Scope): string {
  *   anywhere in the quote (minimum three): no content line can close it, and
  *   every note gets exactly one balanced opening/closing pair.
  * - A literal `</chat-annotations>` ended the block early for text-boundary
- *   parsers. Every case-insensitive occurrence in the quote is neutralised to
- *   `<\/chat-annotations>`, so the plugin's own closing tag stays the only one.
- *   Forged `### 批注 N` headings or `<chat-annotations>` opening tags remain
- *   inert data inside the unbreakable fence. The question and the body are the
- *   user's own instruction text, not third-party data, and are not escaped.
+ *   parsers. Every case-insensitive occurrence (including whitespace before the
+ *   `>`, D-CA-02) in the quote is neutralised to `<\/chat-annotations>`, so the
+ *   plugin's own closing tag stays the only one. Forged `### 批注 N` headings or
+ *   `<chat-annotations>` opening tags remain inert data inside the unbreakable
+ *   fence.
+ *
+ * D-CA-02: the question and the body are the user's own instruction text, but
+ * "trusted source" is not "structurally safe": a multi-line question pasting a
+ * code fence or a literal closing tag must not break the submission's fence
+ * structure either. They go through the same closing-tag neutralisation, and
+ * any line that could OPEN a CommonMark code fence is indented by four spaces
+ * so it can never open one (see neutralizeStructure).
  */
 function fencedQuote(quote: string): { fence: string; text: string } {
   let longestRun = 0;
   for (const run of quote.matchAll(/`+/g)) longestRun = Math.max(longestRun, run[0].length);
   return {
     fence: '`'.repeat(Math.max(3, longestRun + 1)),
-    text: quote.replace(/<\/chat-annotations>/gi, '<\\/chat-annotations>'),
+    text: quote.replace(/<\/chat-annotations\s*>/gi, '<\\/chat-annotations>'),
   };
+}
+/**
+ * A line that could open a CommonMark code fence: >= 3 backticks whose info
+ * string contains no backtick, or >= 3 tildes, with optional leading whitespace.
+ * Prefixing four spaces turns it into an indented line, which can never open a
+ * fence, so the isolation notice and the closing tag are never swallowed into
+ * an unclosed block.
+ */
+const FENCE_OPENER = /^[ \t]*(?:`{3,}[^`]*|~{3,}.*)$/;
+function neutralizeStructure(text: string): string {
+  return text
+    .replace(/<\/chat-annotations\s*>/gi, '<\\/chat-annotations>')
+    .split('\n')
+    .map(line => (FENCE_OPENER.test(line) ? `    ${line}` : line))
+    .join('\n');
 }
 export function formatSubmission(body: string, notes: Annotation[], batchId: string): string {
   const ordered = [...notes].sort((left, right) => left.order - right.order);
   if (ordered.length === 0) throw new Error('至少需要一条批注。');
   if (ordered.some(note => !note.question.trim())) throw new Error('批注问题不能为空。');
 
-  const prompt = body.trim().startsWith('/') ? `正文要求：\n${body.trim()}` : body.trim() || '请依次处理以下聊天批注。';
+  const trimmedBody = body.trim();
+  const prompt = trimmedBody.startsWith('/') ? `正文要求：\n${neutralizeStructure(trimmedBody)}` : neutralizeStructure(trimmedBody) || '请依次处理以下聊天批注。';
   const sections = ordered.map((note, index) => {
     const { fence, text } = fencedQuote(note.anchor.quote);
     return [
       `### 批注 ${index + 1}`,
-      `问题：${note.question.trim()}`,
+      `问题：${neutralizeStructure(note.question.trim())}`,
       '引用原文：',
       `${fence}text`,
       text,

@@ -36,7 +36,10 @@ function AgentPanel({ agentId }) {
   const row3 = <div data-history-row-id="r3"><article data-message-id="m3" data-testid="assistant-message"><p>公式前的文本<span className="katex"><span className="katex-mathml">HIDDEN_MATHML</span><span className="katex-html" aria-hidden="true">VISIBLE_MATH</span></span>公式后的文本</p></article></div>;
   // A long lead before the quoted words, so the lead can be rewritten without touching the 32 characters an anchor keeps as context.
   const row4 = <div data-history-row-id="r4"><article data-message-id="m4" data-testid="assistant-message"><p>这一段是结论之前的铺垫文字，用来把正文撑开一些，使引用位置前面有足够多的内容：被引用的关键结论，后面还有一句结尾。</p></article></div>;
-  const rows = <>{row1}{row2}{row3}{row4}</>;
+  // D-CA-03: an inline SVG carrying a text node, mirroring chart-like host content. The host's
+  // rendered-text extraction excludes `svg`, so the plugin must never quote SVG_HIDDEN_TEXT.
+  const row5 = <div data-history-row-id="r5"><article data-message-id="m5" data-testid="assistant-message"><p>图表前的文本<svg width="40" height="16" viewBox="0 0 40 16"><text x="0" y="12">SVG_HIDDEN_TEXT</text></svg>图表后的文本</p></article></div>;
+  const rows = <>{row1}{row2}{row3}{row4}{row5}</>;
   // Scroll-anchor variants for the DOM degradation regressions. The default
   // renders exactly the original data-testid container; the others exercise the
   // union selector, the nested-match filter, a shared split ancestor and a

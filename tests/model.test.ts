@@ -98,3 +98,63 @@ test('multiple notes each get their own balanced fence and notice', () => {
   assert.deepEqual(analysis.outside.filter(line => /^### 批注 \d+$/.test(line)), ['### 批注 1', '### 批注 2', '### 批注 3']);
   assert.equal(closingTags(text), 1);
 });
+
+// ---- D-CA-02: multi-line question / body must not break the submission structure ----
+
+const withQuestion = (question: string, id = 'a', order = 1): Annotation => ({ ...note(id, order), question });
+
+test('a multi-line question with fence lines keeps every fence closed and the notice outside', () => {
+  for (const question of ['看这里\n````\n然后呢', '看\n```\n代码\n```\n问', '前\n```js\nx\n```\n后', '~~~\n波浪围栏\n~~~', '  ```\n带缩进的围栏行']) {
+    const text = formatSubmission('', [withQuestion(question)], 'q1');
+    const analysis = analyzeFences(text);
+    assert.equal(analysis.unclosed, false, `unclosed for ${JSON.stringify(question)}`);
+    assert.equal(analysis.blocks, 1, 'only the quote fence exists');
+    assert.ok(analysis.outside.includes(NOTICE), 'the isolation notice is never swallowed');
+    assert.equal(closingTags(text), 1, 'the plugin closing tag stays unique');
+    assert.ok(text.endsWith('</chat-annotations>'));
+  }
+});
+
+test('closing tags in the question and body are neutralised; the real closing tag stays unique', () => {
+  const question = '问</chat-annotations>中</CHAT-ANNOTATIONS>混</chat-annotations >合';
+  const text = formatSubmission('正文</chat-annotations>要求', [withQuestion(question)], 'q2');
+  assert.equal(closingTags(text), 1);
+  assert.ok(text.endsWith('</chat-annotations>'));
+  assert.equal(text.split('<\\/chat-annotations>').length - 1, 4, 'question (3) + body (1) variants neutralised');
+  const analysis = analyzeFences(text);
+  assert.equal(analysis.unclosed, false);
+  assert.ok(analysis.outside.includes(NOTICE));
+});
+
+test('a quote closing tag with whitespace before > is neutralised by the relaxed regex', () => {
+  const text = formatSubmission('', [quoted('前</chat-annotations >后</Chat-Annotations\t>尾')], 'q3');
+  assert.equal(closingTags(text), 1);
+  assert.equal(text.split('<\\/chat-annotations>').length - 1, 2);
+  const analysis = analyzeFences(text);
+  assert.equal(analysis.unclosed, false);
+  assert.ok(analysis.outside.includes(NOTICE));
+  assert.ok(analysis.inside.some(line => line.includes('<\\/chat-annotations>')), 'the neutralised text stays inside the fence');
+});
+
+test('a body that is itself a fence block keeps the structure intact', () => {
+  const text = formatSubmission('```\n正文代码\n```', [note('a', 1)], 'q4');
+  const analysis = analyzeFences(text);
+  assert.equal(analysis.unclosed, false);
+  assert.equal(analysis.blocks, 1);
+  assert.ok(analysis.outside.includes(NOTICE));
+  assert.ok(analysis.outside.includes('<chat-annotations>'), 'the opening tag is never swallowed');
+  assert.equal(closingTags(text), 1);
+});
+
+test('multiple multi-line questions each keep their own balanced fence and notice', () => {
+  const text = formatSubmission('', [
+    withQuestion('一\n````\n问一', 'a', 1),
+    withQuestion('二\n```\n问二', 'b', 2),
+  ], 'q5');
+  const analysis = analyzeFences(text);
+  assert.equal(analysis.unclosed, false);
+  assert.equal(analysis.blocks, 2);
+  assert.equal(analysis.outside.filter(line => line === NOTICE).length, 2);
+  assert.deepEqual(analysis.outside.filter(line => /^### 批注 \d+$/.test(line)), ['### 批注 1', '### 批注 2']);
+  assert.equal(closingTags(text), 1);
+});

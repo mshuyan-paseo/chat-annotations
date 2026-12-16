@@ -199,6 +199,30 @@ try {
     assert.equal(await page.locator('.ca-quote').textContent(), '公式后的文本');
     await page.getByRole('button', { name: '取消', exact: true }).click();
   });
+  await check('SVG text never enters quotes (host 0.21.4 exclusion parity, D-CA-03)', async () => {
+    await page.evaluate(() => window.fixture.removePluginAttachment('a1'));
+    await page.waitForTimeout(200);
+    // Select across the inline SVG: from the visible text before it to the visible text after it.
+    const pos = await page.evaluate(() => {
+      const el = document.querySelector('[data-message-id="m5"]');
+      const nodes = []; const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+      for (let n; n = walker.nextNode();) nodes.push(n);
+      const before = nodes.find(n => n.data === '图表前的文本'), after = nodes.find(n => n.data === '图表后的文本');
+      const r = document.createRange(); r.setStart(before, 0); r.setEnd(after, after.length);
+      getSelection().removeAllRanges(); getSelection().addRange(r);
+      const rect = r.getBoundingClientRect(); return { x: rect.x + 3, y: rect.y + rect.height / 2 };
+    });
+    await page.mouse.click(pos.x, pos.y, { button: 'right' });
+    await page.getByRole('menuitem', { name: '批注', exact: true }).click();
+    assert.equal(await page.locator('.ca-quote').textContent(), '图表前的文本图表后的文本');
+    await page.getByRole('textbox', { name: '批注问题' }).fill('跨图表的问题');
+    await page.getByRole('button', { name: '保存批注', exact: true }).click();
+    await page.waitForFunction(() => window.fixture.attachmentItems('a1')[0]?.text.includes('跨图表的问题'));
+    const text = (await attachmentItems())[0].text;
+    assert.ok(!text.includes('SVG_HIDDEN_TEXT'), 'SVG text stays out of the submission too');
+    await page.evaluate(() => window.fixture.removePluginAttachment('a1'));
+    await page.waitForTimeout(200);
+  });
   await check('copy menu uses the official clipboard capability', async () => {
     await annotate('m2', '另一条消息', '复制前的问题');
     await page.evaluate(() => {

@@ -1,7 +1,10 @@
 import { defineRpc, defineSubscription, type RpcInput } from '@getpaseo/plugin';
 import { z } from 'zod';
 const scopeSchema = z.object({ serverId: z.string().min(1), workspaceId: z.string().min(1), agentId: z.string().min(1) });
-const anchorSchema = z.object({ messageId: z.string().min(1), rowId: z.string(), start: z.number().int().nonnegative(), end: z.number().int().positive(), quote: z.string().min(1), prefix: z.string(), suffix: z.string() });
+// D-CA-01: the write boundary must enforce the same interval invariant the store loader
+// checks (end > start), so one malformed RPC can never brick a scope's draft storage.
+const anchorSchema = z.object({ messageId: z.string().min(1), rowId: z.string(), start: z.number().int().nonnegative(), end: z.number().int().positive(), quote: z.string().min(1), prefix: z.string(), suffix: z.string() })
+  .refine((a) => a.end > a.start, { message: '结束偏移必须大于起始偏移' });
 /**
  * Mobile drafts persist on the connected host. Sending itself goes through the
  * official composer attachment, so the v0.1.x begin/finish batch ops are gone;

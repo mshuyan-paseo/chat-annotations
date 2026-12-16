@@ -40,10 +40,11 @@ const OWN = '[data-ca-owned]';
  * filtered by `chatScrollRegions` so one pane never counts as two.
  */
 export const CHAT_SCROLL_SELECTOR = '[data-testid="agent-chat-scroll"], #agent-chat-scroll-web-dom-scroll, #agent-chat-scroll-web-dom-virtualized';
-/** Mirrors Paseo 0.20.3's own rendered-text extraction: hidden KaTeX MathML and
- * aria-hidden presentation never enter quotes; single-line KaTeX spans are
- * tolerated by clamping selection endpoints to the nearest visible text. */
-const EXCLUDED = `button,[role="button"],script,style,[aria-hidden="true"],.katex-mathml,annotation,annotation-xml,[data-paseo-markdown-ignore="true"],${OWN}`;
+/** Mirrors Paseo 0.21.4's own rendered-text extraction (the 0.20.3 list plus `svg`,
+ * which the host added later — D-CA-03): hidden KaTeX MathML, aria-hidden presentation
+ * and SVG text never enter quotes; single-line KaTeX spans are tolerated by clamping
+ * selection endpoints to the nearest visible text. */
+const EXCLUDED = `button,[role="button"],script,style,svg,[aria-hidden="true"],.katex-mathml,annotation,annotation-xml,[data-paseo-markdown-ignore="true"],${OWN}`;
 
 /** The live document/window; only reached on web, where every caller guards. */
 function doc(): DomDocument { return domGlobals.document!; }

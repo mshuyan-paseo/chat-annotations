@@ -31,7 +31,7 @@ export class AnnotationStore {
       for (const n of this.state.notes) {
         if (!n.id || !n.serverId || !n.workspaceId || !n.agentId || !Number.isInteger(n.revision) || !Number.isFinite(n.order) ||
           typeof n.question !== 'string' || typeof n.anchor?.quote !== 'string' ||
-          !Number.isInteger(n.anchor.start) || n.anchor.end <= n.anchor.start) throw new Error();
+          !Number.isInteger(n.anchor.start) || n.anchor.start < 0 || !Number.isInteger(n.anchor.end) || n.anchor.end <= n.anchor.start) throw new Error();
       }
     } catch { throw new Error('批注数据损坏或暂时无法读取。原数据已保留，请恢复存储后重新加载插件。'); }
   }
@@ -50,6 +50,12 @@ export class AnnotationStore {
   }
   add(scope: Scope, anchor: Anchor, question: string): Annotation {
     if (!question.trim()) throw new Error('请输入批注问题。');
+    // D-CA-01: enforce the same anchor invariants at the write boundary that the loader
+    // checks (non-negative integers, end > start), so a single malformed direct RPC can
+    // never persist a note that bricks the whole scope's draft storage on the next load.
+    if (!Number.isInteger(anchor.start) || anchor.start < 0 || !Number.isInteger(anchor.end) || anchor.end <= anchor.start) {
+      throw new Error('批注锚点无效：起始与结束偏移必须为非负整数，且结束偏移必须大于起始偏移。');
+    }
     const key = scopeKey(scope);
     const note: Annotation = { ...scope, anchor: clone(anchor), question: question.trim(), id: this.id(),
       order: this.list(scope).reduce((n, a) => Math.max(n, a.order), 0) + 1, revision: 1, createdAt: this.now(), updatedAt: this.now() };

@@ -57,6 +57,31 @@ test('the host registers mobile state, the state watch, attachment search and di
   const { handlers } = setup();
   assert.deepEqual([...handlers.keys()].sort(), [annotationSearchRpc.name, annotationsStateSubscription.name, mobileDiagnosticRpc.name, mobileStateRpc.name, webDiagnosticRpc.name].sort());
 });
+
+// ---- D-CA-01: a malformed anchor RPC is rejected and never bricks the scope storage ----
+
+test('the anchor schema rejects end <= start at the RPC boundary', () => {
+  const base = { op: 'add' as const, scope, anchor, question: '问题' };
+  assert.equal(mobileStateRpc.input.safeParse(base).success, true);
+  for (const bad of [{ ...anchor, start: 10, end: 5 }, { ...anchor, start: 2, end: 2 }]) {
+    assert.equal(mobileStateRpc.input.safeParse({ ...base, anchor: bad }).success, false);
+  }
+});
+
+test('a malformed anchor reaching the handler is rejected and the scope stays loadable', async () => withFolder(async folder => {
+  const storage = new MobileStorage(folder);
+  const { handlers } = setup(storage);
+  const handler = handlers.get(mobileStateRpc.name)!;
+  await handler({ op: 'add', scope, anchor, question: '合法草稿' });
+  await assert.rejects(() => handler({ op: 'add', scope, anchor: { ...anchor, start: 10, end: 5 }, question: '畸形' }), /锚点无效/);
+  const read = await handler({ op: 'read', scope }) as MobileStateSnapshot;
+  assert.ok(read.raw.includes('合法草稿'));
+  assert.ok(!read.raw.includes('畸形'));
+  // A fresh storage instance (daemon restart) still loads the scope: nothing was bricked.
+  const reopened = new MobileStorage(folder);
+  const snapshot = await reopened.action({ op: 'read', scope });
+  assert.ok(snapshot.raw.includes('合法草稿'));
+}));
 test('a degradation report from the phone is written to the host log as-is', async () => {
   const { handlers, warnings } = setup();
   assert.deepEqual(await handlers.get(mobileDiagnosticRpc.name)!({ reason: 'selection-menu-unavailable', detail: 'native props rejected' }), { ok: true });
