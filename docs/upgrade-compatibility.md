@@ -91,10 +91,16 @@ suites: `test:browser` (desktop web selection, annotation, attachment,
 teardown, the four-level anchor drift regressions and the anchor-union /
 diagnostic regressions) and `test:native-ui` (native React lifecycle with a
 host double). `node scripts/release.mjs` runs the deterministic gates
-(`typecheck`, `build:check`, `test`) and then `verify:ui` by default. Only an
-explicit `CA_SKIP_UI_GATE=1` skips the UI gate; the skip prints a loud console
-warning and is recorded in the release commit and tag message
-(`verify:ui SKIPPED (CA_SKIP_UI_GATE=1)`).
+(`typecheck`, `build:check`, `test`) and then any standalone UI gate that
+`test` does not already invoke (`verify:ui` runs inside `npm test` here, so it
+is never run twice). Normal releases must never skip gates. The only bypass
+is the fleet-unified `--skip-checks` flag: it prints a loud red-bold console
+warning and records the `[skip-checks]` audit marker in BOTH the release
+commit and the annotated tag. Every release atomically fast-forwards `dev`,
+`main` and the annotated tag in one `git update-ref --stdin` transaction; a
+diverged `main` refuses the release without moving any ref. The old
+repo-specific `CA_SKIP_UI_GATE=1` escape hatch was removed by the unified
+release template.
 
 The suites start headless Chromium; `CA_BROWSER_CHANNEL` pins an explicit
 Playwright channel, otherwise the bundled Chromium is used with a fallback to
