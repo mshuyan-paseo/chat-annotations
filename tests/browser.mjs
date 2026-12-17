@@ -236,6 +236,25 @@ try {
     await page.getByRole('menuitem', { name: '复制', exact: true }).click();
     await page.waitForFunction(() => window.__copied === '另一条消息');
   });
+  await check('CA-B1: a failed copy rides the official useToast bridge, never a self-drawn toast', async () => {
+    await page.evaluate(() => window.fixture.failNextCopy('复制失败：剪贴板不可用。'));
+    await page.evaluate(() => {
+      const el = document.querySelector('[data-message-id="m2"]');
+      const node = el.querySelector('p').firstChild;
+      const r = document.createRange(); r.setStart(node, 0); r.setEnd(node, 5);
+      getSelection().removeAllRanges(); getSelection().addRange(r);
+    });
+    const rect = await page.evaluate(() => { const r = getSelection().getRangeAt(0).getBoundingClientRect(); return { x: r.x + 3, y: r.y + r.height / 2 }; });
+    await page.mouse.click(rect.x, rect.y, { button: 'right' });
+    await page.getByRole('menuitem', { name: '复制', exact: true }).click();
+    // notify() reaches the host toast API the mounted pill registered.
+    await page.waitForFunction(() => window.__toastErrors.includes('复制失败：剪贴板不可用。'));
+    assert.equal(await page.locator('.ca-toast').count(), 0, 'no self-drawn toast DOM node is created');
+    assert.ok(await page.evaluate(() => [...document.querySelectorAll('style[data-ca-owned]')].every(s => !s.textContent.includes('ca-toast'))), 'the self-drawn toast CSS is gone');
+    assert.deepEqual(await page.evaluate(() => window.__toastShows), [], 'the error tone rides ToastApi.error, not show');
+    // Reset the recorder so the later "no unexpected toast errors" assertions stay meaningful.
+    await page.evaluate(() => { window.__toastErrors.length = 0; });
+  });
   await check('reload restores drafts into the fresh composer', async () => {
     await page.reload();
     await page.waitForSelector('[data-ca-scope]');

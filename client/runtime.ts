@@ -3,6 +3,7 @@ import type { AttachmentSync } from '../shared/attachment.ts';
 import type { WebDiagnostic } from '../shared/mobile-rpc.ts';
 import type { EditorController } from './editor-state.ts';
 import type { SessionRegistry } from './sessions.ts';
+import type { ToastBridge } from './toast-bridge.ts';
 
 /**
  * One runtime per contribute(client) instance. The desktop app connects several
@@ -17,6 +18,12 @@ export interface PluginRuntime {
   registry: SessionRegistry;
   sync: AttachmentSync;
   editor: EditorController;
+  /**
+   * Official host toast bridge: each mounted pill registers its `useToast()`
+   * API here, so the web selection layer (outside React) surfaces failures
+   * through the official toast instead of a self-drawn DOM node.
+   */
+  toast: ToastBridge;
   /**
    * Web-only hook invoked after a composer pane is (re)tagged, so the selection
    * layer can re-evaluate whether any draft is active. Never set on native.

@@ -42,6 +42,10 @@ export function createAnnotationPillItem(runtime: PluginRuntime) {
     const composerRef = useRef(composer);
     composerRef.current = composer;
     const toast = useToast();
+    // Register this tab's host toast API with the instance bridge so the web
+    // selection layer (outside React) can notify through the official toast.
+    // Token-tracked: unmounting one tab never unregisters another tab's API.
+    useEffect(() => runtime.toast.register(toast), [toast]);
     const paneRef = useRef<any>(null);
     // Hold the host subscription while this agent tab is mounted; the idle
     // lease otherwise releases it once the tab closes and drafts are empty.

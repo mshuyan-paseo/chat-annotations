@@ -262,11 +262,10 @@ export function startWebAnnotations(runtime: PluginRuntime): () => void {
   .ca-actions .ca-primary{background:var(--ca-accent)!important;color:white!important;border-radius:8px;padding:7px 13px}
   .ca-menu{padding:5px;width:150px}.ca-menu button{width:100%;text-align:left}.ca-menu button:hover{background:#8882}
   .ca-error{color:#d26655;font-size:12px;margin-top:6px;white-space:pre-wrap}
-  .ca-toast{position:fixed;pointer-events:auto;bottom:20px;left:50%;transform:translateX(-50%);padding:10px 16px;border-radius:9px;background:var(--ca-bg);color:var(--ca-fg);border:1px solid var(--ca-line);box-shadow:0 4px 20px #0002;max-width:min(600px,90vw)}
   .ca-marker:focus-visible{outline:2px solid var(--ca-accent);outline-offset:2px}
   `;
   document.head.append(style); document.body.append(layer);
-  let popup: DomElement | undefined, toast: DomElement | undefined, toastTimer: ReturnType<typeof setTimeout> | undefined;
+  let popup: DomElement | undefined;
   /** The note whose editor popup is open; a remote push only closes it when this exact note was removed. */
   let editingNote: { scope: Scope; note: Annotation } | undefined;
   let frame = 0, marksSignature = '';
@@ -289,9 +288,10 @@ export function startWebAnnotations(runtime: PluginRuntime): () => void {
   }
   function notify(error: unknown): void {
     if (disposed) return;
-    toast?.remove(); if (toastTimer) clearTimeout(toastTimer);
-    toast = owned('div', 'ca-toast'); toast.setAttribute('role', 'status'); toast.textContent = error instanceof Error ? error.message : String(error);
-    layer.append(toast); toastTimer = setTimeout(() => toast?.remove(), 6500);
+    // Official host toast through the pill-registered bridge; position, style
+    // and duration are owned by the host. Before any pill mounts the bridge is
+    // not ready and the call stays a silent no-op.
+    runtime.toast.notify(error instanceof Error ? error.message : String(error), 'error');
   }
   function push(scope: Scope): void {
     const session = runtime.registry.get(scope);
@@ -530,7 +530,7 @@ export function startWebAnnotations(runtime: PluginRuntime): () => void {
     observer.disconnect(); unsubscribe();
     if (runtime.onPaneTagged === paneTagged) delete runtime.onPaneTagged;
     if (runtime.annotateSelection === annotateSelection) delete runtime.annotateSelection;
-    if (toastTimer) clearTimeout(toastTimer); cancelFrame(frame);
+    cancelFrame(frame);
     document.removeEventListener('contextmenu', contextMenu, true);
     document.removeEventListener('keydown', escape, true);
     document.removeEventListener('pointerdown', outside, true);

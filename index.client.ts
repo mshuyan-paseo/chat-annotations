@@ -7,6 +7,7 @@ import { createInstanceId, type PluginRuntime } from './client/runtime.ts';
 import { createEditorController } from './client/editor-state.ts';
 import { createAnnotationPillItem } from './client/annotations.tsx';
 import { registerNativeSurfaces } from './client/native.tsx';
+import { createToastBridge } from './client/toast-bridge.ts';
 import { startWebAnnotations } from './client/web.ts';
 
 export default function contribute(client: PluginClientContext) {
@@ -15,6 +16,7 @@ export default function contribute(client: PluginClientContext) {
   const instanceId = createInstanceId();
   const sync = new AttachmentSync();
   const editor = createEditorController();
+  const toast = createToastBridge();
   // Every platform reads and writes the host-persisted drafts through the same
   // RPC, and receives remote changes through the same host subscription.
   const registry = new SessionRegistry(
@@ -34,7 +36,7 @@ export default function contribute(client: PluginClientContext) {
   // log, and a failed report never breaks the annotation flow (manual fallback).
   const reportedWebDiagnostics = new Set<string>();
   const runtime: PluginRuntime = {
-    instanceId, client, registry, sync, editor,
+    instanceId, client, registry, sync, editor, toast,
     reportWebDiagnostic: (reason, selectorCount, detail) => {
       if (reportedWebDiagnostics.has(reason)) return;
       reportedWebDiagnostics.add(reason);

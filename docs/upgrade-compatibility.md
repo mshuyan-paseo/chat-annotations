@@ -31,8 +31,8 @@ re-synced on plugin component renders only (no polling); a host-side prop
 reset that does not re-render the plugin row can temporarily hide the menu
 item until the next render.
 
-The manifest requires Paseo `>=0.21.4` (the cross-platform floor:
-min(PC 0.21.5, iOS 0.21.4)); the SDK is aligned to `0.21.5`. The attachment and
+The manifest requires Paseo `>=0.21.5` (fleet-unified floor; the previous
+cross-platform floor was min(PC 0.21.5, iOS 0.21.4)); the SDK is aligned to `0.21.5`. The attachment and
 subscription contracts were verified against the installed client and daemon:
 
 - Running sessions accept an empty prompt when attachments are present; the

@@ -17,6 +17,7 @@ export const controls = window.fixture = {
   webDiagnostics: [],
 };
 window.__toastErrors = [];
+window.__toastShows = [];
 window.__copied = null;
 const emit = () => { controls.revision++; controls.listeners.forEach(listener => listener()); };
 const useFixtureRevision = () => useSyncExternalStore(
@@ -112,8 +113,16 @@ export const ComposerPill = ({ label, title, onPress }) => <button aria-label={t
 export const Icon = ({ name }) => <span data-icon={name} />;
 export const Markdown = ({ children }) => <div data-markdown="true">{children}</div>;
 export const ScrollView = ({ children }) => <div style={{ display: 'flex', overflowX: 'auto' }}>{children}</div>;
-export const useToast = () => ({ show() {}, error(message) { window.__toastErrors.push(message); } });
-export const copyText = async text => { window.__copied = text; };
+export const useToast = () => ({
+  show(message, options) { window.__toastShows.push({ message, variant: options?.variant ?? 'default' }); },
+  error(message) { window.__toastErrors.push(message); },
+});
+let copyFailure = null;
+controls.failNextCopy = message => { copyFailure = message; };
+export const copyText = async text => {
+  if (copyFailure) { const message = copyFailure; copyFailure = null; throw new Error(message); }
+  window.__copied = text;
+};
 export const Modal = ({ open, title, children }) => open ? createPortal(<div role="dialog" aria-label={title}>{children}</div>, document.body) : null;
 Modal.Content = ({ children }) => <div>{children}</div>;
 export const TextInput = ({ accessibilityLabel, defaultValue, value, onChangeText, placeholder, editable }) => (
