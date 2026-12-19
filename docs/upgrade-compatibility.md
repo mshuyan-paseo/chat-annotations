@@ -121,6 +121,20 @@ host-provided SDK rejects the unknown hook name; registration degrades to one
 plugin-log warning and the plugin keeps loading (manifest floor `>=0.21.5`),
 with the pre-0.22.0 archive behavior unchanged there.
 
+## Managed install (`npm ci --omit=dev`)
+
+This plugin declares no runtime dependencies: every SDK import
+(`@getpaseo/plugin`, `/server`, `/client`, `/client/ui`) is host-externalized,
+and the host compiler's type scan exempts those specifiers. Verified on Paseo
+0.22.0 (dispatch 34-S2 addendum): a temp copy installed with
+`npm ci --omit=dev` (empty `node_modules`) compiles through the real host
+`compileDirectoryPlugin`, and both bundles are byte-identical to the dev
+compile. The fleet-wide `zod-aot` production pin that connector plugins need
+(their bundled `@getpaseo/client` 0.22.0 type chain reaches
+`protocol/ws-outbound.aot.d.ts` → `zod-aot`) is therefore NOT required here;
+do not add it unless a future change introduces a non-externalized
+`@getpaseo/client`/`protocol` runtime import.
+
 ## Upgrade check
 
 Run these steps after any Paseo upgrade:
