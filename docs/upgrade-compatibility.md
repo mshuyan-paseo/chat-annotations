@@ -108,6 +108,19 @@ the system `msedge`. Screenshots and `browser-results.json` are written to the
 system temp directory by default so a gate run never dirties the repository;
 set `CA_EVIDENCE_DIR=docs/evidence` to write them into the repository instead.
 
+## Archive draft protection (Paseo 0.22.0)
+
+`workspace.archive.before` (added in 0.22.0) warns before a workspace archive
+destroys unsent annotation drafts: the check counts unsent notes per workspace
+(v2 drafts plus still-draft v1 notes; a scope's v2 file wins over its stale
+legacy twin) and returns one warning when any exist. Any warning blocks a
+non-forced archive until the user confirms; cleanup still runs only in
+`agent.archive.after`, i.e. after the archive is confirmed. The check is
+read-only and serialized with draft writes. On hosts older than 0.22.0 the
+host-provided SDK rejects the unknown hook name; registration degrades to one
+plugin-log warning and the plugin keeps loading (manifest floor `>=0.21.5`),
+with the pre-0.22.0 archive behavior unchanged there.
+
 ## Upgrade check
 
 Run these steps after any Paseo upgrade:

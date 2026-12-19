@@ -37,6 +37,29 @@ export function draftOwnerAgentIds(raw: string): Set<string> {
   return owners;
 }
 
+/**
+ * Unsent draft annotations per workspace in one stored draft file. v2 notes are all
+ * pending drafts; v1 notes stay drafts until their batch is accepted (`state: 'sent'`),
+ * and the v0.1.x batch ledger carries no unsent content beyond those notes, so only
+ * notes are counted. An unparseable or note-less file yields an empty map.
+ */
+export function draftWorkspaceCounts(raw: string): Map<string, number> {
+  const counts = new Map<string, number>();
+  let parsed: unknown;
+  try { parsed = JSON.parse(raw); } catch { return counts; }
+  if (typeof parsed !== 'object' || parsed === null) return counts;
+  const record = parsed as Record<string, unknown>;
+  if (!Array.isArray(record.notes)) return counts;
+  for (const item of record.notes) {
+    if (typeof item !== 'object' || item === null) continue;
+    const note = item as { workspaceId?: unknown; state?: unknown };
+    if (note.state === 'sent') continue;
+    if (typeof note.workspaceId !== 'string' || !note.workspaceId) continue;
+    counts.set(note.workspaceId, (counts.get(note.workspaceId) ?? 0) + 1);
+  }
+  return counts;
+}
+
 export class MobileStorage {
   /** One epoch per storage instance (daemon/plugin lifetime); a restart rotates it so clients accept the seq reset. */
   readonly epoch = randomUUID();
@@ -144,6 +167,32 @@ export class MobileStorage {
     return result;
   }
   forgetAgent(agentId: string): Promise<number> { return this.forgetAgents(id => id === agentId); }
+  /**
+   * Unsent draft annotations stored for one workspace, for the archive-before warning.
+   * Read-only, and serialized with writes so it never races a draft change. A scope's
+   * v2 file wins over its legacy twin (mirrors run()), so a migrated draft is never
+   * double-counted; a missing storage folder is already clean.
+   */
+  countWorkspaceDrafts(workspaceId: string): Promise<number> {
+    const work = async () => {
+      let names: string[];
+      try { names = await readdir(this.folder); } catch (e) { if ((e as NodeJS.ErrnoException).code === 'ENOENT') return 0; throw e; }
+      const v2Present = new Set(names.filter(name => /^[0-9a-f]{64}\.v2\.json$/.test(name)));
+      let total = 0;
+      for (const name of names) {
+        const match = /^([0-9a-f]{64})(\.v2)?\.json$/.exec(name);
+        if (!match) continue;
+        if (!match[2] && v2Present.has(`${match[1]}.v2.json`)) continue;
+        const raw = await this.readIfExists(join(this.folder, name)).catch(() => null);
+        if (raw === null) continue;
+        total += draftWorkspaceCounts(raw).get(workspaceId) ?? 0;
+      }
+      return total;
+    };
+    const result = this.queue.then(work, work);
+    this.queue = result.catch(() => {});
+    return result;
+  }
   private async readIfExists(file: string): Promise<string | null> {
     try { return await readFile(file, 'utf8'); } catch (e) { if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e; return null; }
   }

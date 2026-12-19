@@ -13,6 +13,9 @@ export default function contribute(server: PluginServerContext, log: { warn(mess
   // Hard-deleted sessions' drafts are retained for the same reason: on a connection without
   // the projectless capability no host signal distinguishes deletion from invisibility.
   // The sweep needs the host API, which only handler/hook contexts carry.
+  // Dispatch 34-S2: on Paseo 0.22.0 the workspace.archive.before check warns about unsent
+  // drafts BEFORE a workspace archive destroys them; cleanup still happens only in
+  // agent.archive.after, i.e. after the archive is confirmed (the user forced past the warning).
   let swept = false;
   const sweepOnce = (paseo: PluginHandlerContext['paseo']) => {
     if (swept) return;
@@ -40,6 +43,19 @@ export default function contribute(server: PluginServerContext, log: { warn(mess
       log.warn(`[chat-annotations] 清理已结束会话的批注草稿失败：${error instanceof Error ? error.message : String(error)}`);
     });
   };
+  // The check only reads; any warning blocks a non-forced archive until the user confirms.
+  // The runtime SDK is host-provided: on Paseo < 0.22.0 addHook rejects the unknown hook
+  // name, so degrade to the pre-0.22.0 behavior (no warning) instead of failing the load —
+  // the manifest floor stays >=0.21.5.
+  try {
+    server.addHook('workspace.archive.before', async ({ workspace }) => {
+      const drafts = await storage.countWorkspaceDrafts(workspace.id);
+      if (drafts === 0) return { warnings: [] };
+      return { warnings: [{ code: 'unsent-annotation-drafts', message: `该工作区还有 ${drafts} 条未发送的聊天批注草稿，继续归档将清理这些草稿且无法恢复。请先发送或删除批注；确认放弃草稿后再继续归档。` }] };
+    });
+  } catch (error) {
+    log.warn(`[chat-annotations] 宿主不支持 workspace.archive.before，未发送批注草稿的归档警告未启用：${error instanceof Error ? error.message : String(error)}`);
+  }
   server.addHook('agent.archive.after', async ({ agent }) => {
     await storage.forgetAgent(agent.id).catch(error => log.warn(`[chat-annotations] 清理已归档会话的批注草稿失败：${error instanceof Error ? error.message : String(error)}`));
   });

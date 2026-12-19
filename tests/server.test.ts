@@ -209,6 +209,69 @@ test('agent.archive.after forgets the archived agent draft and leaves other draf
   assert.deepEqual(kept.notes.map((note: { question: string }) => note.question), ['草稿-kept']);
   assert.deepEqual(warnings, []);
 }));
+// ---- Dispatch 34-S2: workspace.archive.before protects unsent drafts (Paseo 0.22.0) ----
+test('workspace.archive.before warns with the unsent draft count and changes nothing', async () => withFolder(async folder => {
+  const storage = new TrackingStorage(folder);
+  await seedDraft(storage, 'a1');
+  await seedDraft(storage, 'a1', '第二问');
+  await seedDraft(storage, 'a2');
+  await storage.action({ op: 'add', scope: { ...scope, workspaceId: 'w2', agentId: 'other-ws' }, anchor, question: '另一工作区' });
+  const before = (await readdir(folder)).sort();
+  const { hooks, warnings } = setup(storage);
+  const hook = hooks.get('workspace.archive.before');
+  assert.equal(typeof hook, 'function', 'the archive-before check is registered');
+  const result = await hook!({ workspace: { id: 'w1' } });
+  assert.equal(result.warnings.length, 1);
+  assert.equal(result.warnings[0].code, 'unsent-annotation-drafts');
+  assert.ok(result.warnings[0].message.includes('3 条'), result.warnings[0].message);
+  assert.ok(result.warnings[0].message.includes('无法恢复'), 'the warning must name the irreversible loss');
+  assert.deepEqual((await readdir(folder)).sort(), before, 'the check is read-only');
+  assert.deepEqual(storage.forgotten, [], 'the check never cleans drafts');
+  assert.equal(storage.sweepRuns, 0);
+  assert.deepEqual(warnings, []);
+}));
+test('workspace.archive.before returns no warnings without drafts in that workspace', async () => withFolder(async folder => {
+  const storage = new TrackingStorage(folder);
+  const { hooks } = setup(storage);
+  const hook = hooks.get('workspace.archive.before')!;
+  assert.deepEqual(await hook({ workspace: { id: 'w1' } }), { warnings: [] }, 'empty storage');
+  await storage.action({ op: 'add', scope: { ...scope, workspaceId: 'w2' }, anchor, question: '另一工作区' });
+  assert.deepEqual(await hook({ workspace: { id: 'w1' } }), { warnings: [] }, 'drafts of another workspace do not warn');
+  assert.equal((await hook({ workspace: { id: 'w2' } })).warnings.length, 1);
+}));
+test('a confirmed (forced) archive still cleans drafts through agent.archive.after', async () => withFolder(async folder => {
+  const storage = new TrackingStorage(folder);
+  await seedDraft(storage, 'a1');
+  await seedDraft(storage, 'a2');
+  const { hooks } = setup(storage);
+  const before = hooks.get('workspace.archive.before')!;
+  const after = hooks.get('agent.archive.after')!;
+  assert.equal((await before({ workspace: { id: 'w1' } })).warnings.length, 1, 'the archive is blocked until confirmed');
+  // The user forces the archive; the host then archives each agent and fires the after hook.
+  await after({ agent: { id: 'a1' }, archivedAt: '2026-01-01T00:00:00.000Z' });
+  await after({ agent: { id: 'a2' }, archivedAt: '2026-01-01T00:00:00.000Z' });
+  assert.deepEqual(await readdir(folder), [], 'cleanup ran only after the confirmed archive');
+  assert.deepEqual(await before({ workspace: { id: 'w1' } }), { warnings: [] });
+}));
+test('on a host without workspace.archive.before the plugin loads and logs the degradation', async () => withFolder(async folder => {
+  const storage = new TrackingStorage(folder);
+  await seedDraft(storage, 'a1');
+  const handlers = new Map<string, Handler>(), hooks = new Map<string, Handler>(), warnings: string[] = [];
+  contribute({
+    handle(contract: { name: string }, handler: Handler) { handlers.set(contract.name, handler); },
+    addHook(name: string, handler: Handler) {
+      // The host-provided SDK adapter on Paseo < 0.22.0 rejects the unknown hook name.
+      if (name === 'workspace.archive.before') throw new Error(`Unknown lifecycle hook: ${name}`);
+      hooks.set(name, handler);
+    },
+  } as unknown as Parameters<typeof contribute>[0], { warn: message => warnings.push(message) }, storage);
+  assert.equal(typeof hooks.get('agent.archive.after'), 'function', 'the cleanup hook still registers');
+  assert.equal(handlers.size, 5, 'every RPC/subscription still registers');
+  assert.equal(warnings.length, 1);
+  assert.ok(warnings[0].startsWith('[chat-annotations]'), warnings[0]);
+  assert.ok(warnings[0].includes('workspace.archive.before'), warnings[0]);
+  assert.ok(warnings[0].includes('Unknown lifecycle hook'), warnings[0]);
+}));
 test('the first state RPC sweeps confirmed-archived drafts across pages, keeps live and invisible drafts, and only runs once', async () => withFolder(async folder => {
   const storage = new TrackingStorage(folder);
   for (const agentId of ['live-1', 'live-2', 'archived-1', 'archived-2', 'invisible-1']) await seedDraft(storage, agentId);

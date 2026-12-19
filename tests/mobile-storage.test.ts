@@ -4,7 +4,7 @@ import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { MobileStorage, draftOwnerAgentIds } from '../server/mobile-storage.ts';
+import { MobileStorage, draftOwnerAgentIds, draftWorkspaceCounts } from '../server/mobile-storage.ts';
 import { scopeKey } from '../shared/model.ts';
 import type { MobileStateSnapshot } from '../shared/mobile-rpc.ts';
 const scope = { serverId: 's1', workspaceId: 'w1', agentId: 'a1' };
@@ -330,4 +330,50 @@ test('forgetAgent serializes with queued draft actions', async () => withFolder(
   assert.equal(await forgotten, 1, 'the cleanup sees the queued write');
   assert.deepEqual(parse(await readAfter).notes, [], 'the queued read runs after the cleanup');
   assert.deepEqual(await readdir(folder), []);
+}));
+test('draftWorkspaceCounts counts unsent notes per workspace across v2 and legacy shapes', () => {
+  const note = (workspaceId: string, extra: Record<string, unknown> = {}) => ({ id: 'n', serverId: 's1', workspaceId, agentId: 'a1', anchor, question: '草稿', revision: 1, order: 1, createdAt: 1, updatedAt: 1, ...extra });
+  const v2 = JSON.stringify({ version: 2, notes: [note('w1'), note('w1'), note('w2')], batchIds: {}, attachmentRevisions: {} });
+  assert.deepEqual([...draftWorkspaceCounts(v2)], [['w1', 2], ['w2', 1]]);
+  // v1: only draft notes count; sent notes, the sent ledger and the batch ledger do not.
+  const v1 = JSON.stringify({
+    version: 1,
+    notes: [note('w1', { state: 'draft' }), note('w1', { state: 'sent' }), note('w2')],
+    sent: [note('w1', { state: 'sent' })],
+    batches: [{ id: 'b', serverId: 's1', workspaceId: 'w1', agentId: 'a1', body: '正文', revisions: [], state: 'sending', createdAt: 1, updatedAt: 1 }],
+  });
+  assert.deepEqual([...draftWorkspaceCounts(v1)], [['w1', 1], ['w2', 1]]);
+  for (const raw of ['{broken', 'null', '[]', '"text"', JSON.stringify({ version: 2, notes: [], batchIds: {}, attachmentRevisions: {} }), JSON.stringify({ version: 2, notes: [null, { workspaceId: 7 }, { workspaceId: '' }] })]) {
+    assert.equal(draftWorkspaceCounts(raw).size, 0, raw);
+  }
+});
+test('countWorkspaceDrafts isolates workspaces and prefers the v2 file over a stale legacy twin', async () => withFolder(async folder => {
+  const store = new MobileStorage(folder);
+  await store.action({ op: 'add', scope, anchor, question: '第一问' });
+  await store.action({ op: 'add', scope, anchor, question: '第二问' });
+  // A stale legacy twin of the same scope (pre-migration bytes) must not double-count.
+  await writeFile(join(folder, `${key}.json`), JSON.stringify(v2Draft), 'utf8');
+  // A legacy-only scope in the same workspace still counts its unsent draft.
+  const legacyScope = { ...scope, agentId: 'a-legacy' };
+  const legacyKey = createHash('sha256').update(scopeKey(legacyScope)).digest('hex');
+  await writeFile(join(folder, `${legacyKey}.json`), JSON.stringify({ version: 1, notes: [{ id: 'n2', ...legacyScope, anchor, question: '旧草稿', state: 'draft', revision: 1, order: 1, createdAt: 1, updatedAt: 1 }], batches: [] }), 'utf8');
+  // Another workspace is isolated.
+  const otherScope = { ...scope, workspaceId: 'w2' };
+  await store.action({ op: 'add', scope: otherScope, anchor, question: '另一工作区' });
+  assert.equal(await store.countWorkspaceDrafts('w1'), 3);
+  assert.equal(await store.countWorkspaceDrafts('w2'), 1);
+  assert.equal(await store.countWorkspaceDrafts('unknown-workspace'), 0);
+}));
+test('countWorkspaceDrafts treats a missing folder as zero and never writes', async () => withFolder(async folder => {
+  const missing = join(folder, 'missing');
+  const store = new MobileStorage(missing);
+  assert.equal(await store.countWorkspaceDrafts('w1'), 0);
+  await assert.rejects(readdir(missing), (error: NodeJS.ErrnoException) => error.code === 'ENOENT');
+}));
+test('countWorkspaceDrafts serializes with queued draft actions', async () => withFolder(async folder => {
+  const store = new MobileStorage(folder);
+  const added = store.action({ op: 'add', scope, anchor, question: '排队写入' });
+  const counted = store.countWorkspaceDrafts('w1');
+  assert.equal((await added).seq, 1, 'the queued write runs before the count');
+  assert.equal(await counted, 1, 'the count sees the queued write');
 }));
