@@ -209,50 +209,87 @@ test('agent.archive.after forgets the archived agent draft and leaves other draf
   assert.deepEqual(kept.notes.map((note: { question: string }) => note.question), ['草稿-kept']);
   assert.deepEqual(warnings, []);
 }));
-test('the first state RPC sweeps drafts across pages, keeps live drafts and only runs once', async () => withFolder(async folder => {
+test('the first state RPC sweeps confirmed-archived drafts across pages, keeps live and invisible drafts, and only runs once', async () => withFolder(async folder => {
   const storage = new TrackingStorage(folder);
-  for (const agentId of ['live-1', 'live-2', 'gone-1', 'gone-2']) await seedDraft(storage, agentId);
+  for (const agentId of ['live-1', 'live-2', 'archived-1', 'archived-2', 'invisible-1']) await seedDraft(storage, agentId);
   const pageCalls: any[] = [];
   const list = async (options: any) => {
     pageCalls.push(options);
     if (pageCalls.length === 1) {
-      return { entries: [{ agent: { id: 'live-1' } }], pageInfo: { hasMore: true, nextCursor: 'page-2', prevCursor: null } };
+      return { entries: [{ agent: { id: 'live-1' } }, { agent: { id: 'archived-1', archivedAt: '2026-01-01T00:00:00.000Z' } }], pageInfo: { hasMore: true, nextCursor: 'page-2', prevCursor: null } };
     }
-    return { entries: [{ agent: { id: 'live-2' } }], pageInfo: { hasMore: false, nextCursor: null, prevCursor: 'page-1' } };
+    return { entries: [{ agent: { id: 'live-2' } }, { agent: { id: 'archived-2', archivedAt: '2026-01-02T00:00:00.000Z' } }], pageInfo: { hasMore: false, nextCursor: null, prevCursor: 'page-1' } };
   };
   const { handlers } = setup(storage);
   const handler = handlers.get(mobileStateRpc.name)!;
   await handler({ op: 'read', scope }, { paseo: { agents: { list } } });
   await waitUntil(async () => {
     const names = await readdir(folder);
-    return !names.includes(draftName('gone-1')) && !names.includes(draftName('gone-2'));
-  }, 'the paginated sweep should remove only stale drafts');
-  assert.deepEqual((await readdir(folder)).sort(), [draftName('live-1'), draftName('live-2')].sort());
+    return !names.includes(draftName('archived-1')) && !names.includes(draftName('archived-2'));
+  }, 'the paginated sweep should remove only confirmed-archived drafts');
+  assert.deepEqual((await readdir(folder)).sort(), [draftName('live-1'), draftName('live-2'), draftName('invisible-1')].sort());
   assert.deepEqual(pageCalls.map(call => call.page), [{ limit: 200 }, { limit: 200, cursor: 'page-2' }]);
-  assert.deepEqual(pageCalls.map(call => call.filter), [{ includeBackground: true }, { includeBackground: true }]);
+  assert.deepEqual(pageCalls.map(call => call.filter), [{ includeBackground: true, includeArchived: true }, { includeBackground: true, includeArchived: true }]);
   assert.equal(storage.sweepRuns, 1);
   await handler({ op: 'read', scope }, { paseo: { agents: { list } } });
   await flush();
   assert.equal(pageCalls.length, 2, 'a second RPC must not list agents again');
   assert.equal(storage.sweepRuns, 1, 'the sweep stays single-flight for the plugin run');
 }));
+// 27B (26A1 P2): from Paseo 0.21.7 on, agents inside projectless workspaces are invisible to
+// the plugin connection. Absence from the list is NOT a deletion/archive confirmation.
+test('an agent merely absent from the archived-inclusive list keeps its drafts', async () => withFolder(async folder => {
+  const storage = new TrackingStorage(folder);
+  await seedDraft(storage, 'projectless-invisible');
+  await seedDraft(storage, 'hard-deleted-maybe');
+  const list = async () => ({ entries: [{ agent: { id: 'someone-else' } }], pageInfo: { hasMore: false, nextCursor: null, prevCursor: null } });
+  const { handlers } = setup(storage);
+  await handlers.get(mobileStateRpc.name)!({ op: 'read', scope }, { paseo: { agents: { list } } });
+  await waitUntil(() => storage.sweepRuns === 1, 'the sweep must run');
+  await flush();
+  assert.deepEqual((await readdir(folder)).sort(), [draftName('hard-deleted-maybe'), draftName('projectless-invisible')].sort(),
+    'a complete walk that confirms nothing removes nothing');
+}));
+test('a complete walk with only live agents removes nothing', async () => withFolder(async folder => {
+  const storage = new TrackingStorage(folder);
+  await seedDraft(storage, 'live-only');
+  const list = async () => ({ entries: [{ agent: { id: 'live-only' } }], pageInfo: { hasMore: false, nextCursor: null, prevCursor: null } });
+  const { handlers } = setup(storage);
+  await handlers.get(mobileStateRpc.name)!({ op: 'read', scope }, { paseo: { agents: { list } } });
+  await waitUntil(() => storage.sweepRuns === 1, 'the sweep must run');
+  await flush();
+  assert.deepEqual(await readdir(folder), [draftName('live-only')]);
+}));
+test('an archivedAt entry in the walk confirms the archive and removes exactly that draft', async () => withFolder(async folder => {
+  const storage = new TrackingStorage(folder);
+  await seedDraft(storage, 'confirmed-archived');
+  await seedDraft(storage, 'still-live');
+  const list = async () => ({ entries: [
+    { agent: { id: 'confirmed-archived', archivedAt: '2026-01-01T00:00:00.000Z' } },
+    { agent: { id: 'still-live', archivedAt: null } },
+  ], pageInfo: { hasMore: false, nextCursor: null, prevCursor: null } });
+  const { handlers } = setup(storage);
+  await handlers.get(mobileStateRpc.name)!({ op: 'read', scope }, { paseo: { agents: { list } } });
+  await waitUntil(async () => !(await readdir(folder)).includes(draftName('confirmed-archived')), 'the confirmed archive is removed');
+  assert.deepEqual(await readdir(folder), [draftName('still-live')]);
+}));
 test('a failed sweep warns, keeps drafts and retries on a later state RPC', async () => withFolder(async folder => {
   const storage = new TrackingStorage(folder);
-  await seedDraft(storage, 'gone');
+  await seedDraft(storage, 'archived-later');
   let listCalls = 0;
   const list = async () => {
     listCalls++;
     if (listCalls === 1) throw new Error('host offline');
-    return { entries: [], pageInfo: { hasMore: false, nextCursor: null, prevCursor: null } };
+    return { entries: [{ agent: { id: 'archived-later', archivedAt: '2026-01-01T00:00:00.000Z' } }], pageInfo: { hasMore: false, nextCursor: null, prevCursor: null } };
   };
   const { handlers, warnings } = setup(storage);
   const handler = handlers.get(mobileStateRpc.name)!;
   await handler({ op: 'read', scope }, { paseo: { agents: { list } } });
   await waitUntil(() => warnings.length === 1, 'the first failure must be logged');
   assert.match(warnings[0], /host offline/);
-  assert.deepEqual(await readdir(folder), [draftName('gone')], 'a failed walk removes nothing');
+  assert.deepEqual(await readdir(folder), [draftName('archived-later')], 'a failed walk removes nothing');
   await handler({ op: 'read', scope }, { paseo: { agents: { list } } });
-  await waitUntil(async () => !(await readdir(folder)).includes(draftName('gone')), 'the later RPC must retry the sweep');
+  await waitUntil(async () => !(await readdir(folder)).includes(draftName('archived-later')), 'the later RPC must retry the sweep');
   assert.equal(listCalls, 2);
   assert.equal(storage.sweepRuns, 1);
   assert.equal(warnings.length, 1);

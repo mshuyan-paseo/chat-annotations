@@ -4,32 +4,37 @@ import { annotationSearchRpc } from './shared/attachment.ts';
 import { MobileStorage } from './server/mobile-storage.ts';
 
 export default function contribute(server: PluginServerContext, log: { warn(message: string): void } = console, storage = new MobileStorage()) {
-  // Drafts of archived/deleted sessions are never sent: drop them on archive, and once per plugin
-  // run sweep the drafts of sessions that no longer exist (archived before this version, or
-  // hard-deleted). The sweep needs the host API, which only handler/hook contexts carry.
+  // Drafts of archived sessions are never sent: drop them on archive, and once per plugin run
+  // sweep the drafts of sessions whose archive is CONFIRMED by the host. 27B (26A1 P2): the
+  // sweep is conservative — from Paseo 0.21.7 on, agents inside projectless workspaces are
+  // invisible to the plugin connection, so "absent from the list" no longer proves a session
+  // ended. Only an explicit archivedAt in the full archived-inclusive walk (or the
+  // agent.archive.after hook) authorizes removal; a merely invisible session keeps its drafts.
+  // Hard-deleted sessions' drafts are retained for the same reason: on a connection without
+  // the projectless capability no host signal distinguishes deletion from invisibility.
+  // The sweep needs the host API, which only handler/hook contexts carry.
   let swept = false;
   const sweepOnce = (paseo: PluginHandlerContext['paseo']) => {
     if (swept) return;
     swept = true;
     void (async () => {
-      const live = new Set<string>();
+      const confirmedArchived = new Set<string>();
       let cursor: string | undefined;
       let complete = false;
-      // Archived sessions are expected to be hidden by default; the live set here relies
-      // primarily on the paginated list walking together with the `agent.archive.after`
-      // hook, not on an absolute host guarantee. An incomplete walk removes nothing:
-      // either the 50-page cap was hit, or the host said there is another page but
-      // supplied no cursor to reach it.
+      // An incomplete walk removes nothing: either the 50-page cap was hit, or the host
+      // said there is another page but supplied no cursor to reach it.
       for (let page = 0; page < 50; page++) {
-        const result = await paseo.agents.list({ page: { limit: 200, ...(cursor ? { cursor } : {}) }, filter: { includeBackground: true } });
-        for (const { agent } of result.entries) live.add(agent.id);
+        const result = await paseo.agents.list({ page: { limit: 200, ...(cursor ? { cursor } : {}) }, filter: { includeBackground: true, includeArchived: true } });
+        for (const { agent } of result.entries) {
+          if (agent.archivedAt) confirmedArchived.add(agent.id);
+        }
         if (!result.pageInfo.hasMore) { complete = true; break; }
         if (!result.pageInfo.nextCursor) return;
         cursor = result.pageInfo.nextCursor;
       }
       if (!complete) return;
-      const removed = await storage.forgetAgents(agentId => !live.has(agentId));
-      if (removed > 0) console.log(`[chat-annotations] 已清理 ${removed} 个已归档或已删除会话的批注草稿`);
+      const removed = await storage.forgetAgents(agentId => confirmedArchived.has(agentId));
+      if (removed > 0) console.log(`[chat-annotations] 已清理 ${removed} 个已确认归档会话的批注草稿`);
     })().catch(error => {
       swept = false;
       log.warn(`[chat-annotations] 清理已结束会话的批注草稿失败：${error instanceof Error ? error.message : String(error)}`);
